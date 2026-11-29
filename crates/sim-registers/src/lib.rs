@@ -182,22 +182,24 @@ fn cell_voltage_factor(module_index: usize, cell_index: usize) -> f64 {
 /// extended block), but never use HR 31-32 for scheduling.
 /// AC-coupled models: only 1 basic charge/discharge slot (HR 94-95 / HR 56-57), no slot 2 at all.
 fn uses_gen3_extended_slots(inverter_type: &str) -> bool {
-    match inverter_type {
-        // Gen1 hybrids: 2-slot max, classic HR 31-32
-        "Gen1Hybrid" => false,
-        // Gen2 hybrids: 1 charge/discharge slot only (HR 94-95 / HR 56-57)
-        "Gen2Hybrid" => false,
-        // AC-coupled: only 1 basic charge/discharge slot
-        "ACCoupled" | "ACCoupled2" => false,
-        // Everything else is Gen3-era or later → HR 243-244
-        _ => true,
-    }
+    // GivTCP publishes charge slot 1 and discharge slots 1-2 on Gen 1, Gen 2,
+    // AC-coupled and Polar, and the 10-slot map (charge slot 2 at HR 243-244)
+    // on everything else (read.py getTimeslots, HEM #519).
+    !(matches!(
+        inverter_type,
+        "Gen1Hybrid" | "Gen2Hybrid" | "ACCoupled" | "ACCoupled2"
+    ) || inverter_type.starts_with("Polar"))
 }
 
-/// Returns true for inverter types that support a second charge/discharge slot.
-/// Gen2 hybrids and AC-coupled models only have 1 programmable charge/discharge slot.
-fn has_slot_2(inverter_type: &str) -> bool {
-    !matches!(inverter_type, "Gen2Hybrid" | "ACCoupled" | "ACCoupled2")
+/// What a one-slot model holds at HR 31-32, which isn't a charge slot there:
+/// 1/4 on the AC and Gen 2 captures, 0/4 on Gen 1 (givenergy-modbus fork
+/// tests/fixtures/captures, HEM #519). `None` keeps the disabled sentinel.
+fn hr_31_32_constants(inverter_type: &str) -> Option<(u16, u16)> {
+    match inverter_type {
+        "ACCoupled" | "ACCoupled2" | "Gen2Hybrid" => Some((1, 4)),
+        "Gen1Hybrid" => Some((0, 4)),
+        _ => None,
+    }
 }
 
 /// Returns true for three-phase inverter types that report line-to-line
@@ -1256,14 +1258,16 @@ impl RegisterStore {
                     self.values.insert(key, 0x32);
                     continue;
                 }
-                // HR 31: Charge slot 2 start (HHMM)
+                // HR 31-32: charge slot 2 on the two-slot map only; the
+                // one-slot models hold constants here (HEM #519).
                 "ge_hr_charge_slot_2_start" => {
-                    self.values.insert(key, 60); // disabled sentinel
+                    let value = hr_31_32_constants(&state.config.inverter_type).map_or(60, |c| c.0);
+                    self.values.insert(key, value);
                     continue;
                 }
-                // HR 32: Charge slot 2 end (HHMM)
                 "ge_hr_charge_slot_2_end" => {
-                    self.values.insert(key, 60); // disabled sentinel
+                    let value = hr_31_32_constants(&state.config.inverter_type).map_or(60, |c| c.1);
+                    self.values.insert(key, value);
                     continue;
                 }
                 // HR 35-40: System time
@@ -2409,7 +2413,6 @@ impl RegisterStore {
         // Gen3+ uses HR 243-244 for charge slot 2; Gen1 uses HR 31-32.
         // Gen2 and AC-coupled do not support slot 2.
         let gen3_ext = uses_gen3_extended_slots(inverter_type);
-        let slot2 = has_slot_2(inverter_type);
         // Convert decimal hours to HHMM.
         // 0.0 → 0 (valid 00:00 midnight). Negative → 60 (disabled).
         let hrs_to_hhmm = |h: f64| -> u16 {
@@ -2437,15 +2440,12 @@ impl RegisterStore {
         self.write(94, schedule.raw_time_or(94, cs1_start));
         self.write(95, schedule.raw_time_or(95, cs1_end));
         let (cs2_start, cs2_end) = slot_pair(schedule.charge_start_2, schedule.charge_end_2);
-        if gen3_ext && slot2 {
-            // Gen3+ firmware stores charge slot 2 at HR 243-244.
-            // HR 31-32 is stale/garbage on real Gen3 — leave at disabled sentinel.
+        if gen3_ext {
+            // The 10-slot map stores charge slot 2 at HR 243-244. HR 31-32
+            // isn't a charge slot on any model here (HEM #519): the one-slot
+            // models keep constants there, set by `project_from_state`.
             self.write(243, schedule.raw_time_or(243, cs2_start));
             self.write(244, schedule.raw_time_or(244, cs2_end));
-        } else if slot2 {
-            // Gen1: classic HR 31-32 for charge slot 2.
-            self.write(31, schedule.raw_time_or(31, cs2_start));
-            self.write(32, schedule.raw_time_or(32, cs2_end));
         }
         let (cs3_s, cs3_e) = slot_pair(schedule.charge_start_3, schedule.charge_end_3);
         self.write(246, schedule.raw_time_or(246, cs3_s));
@@ -2475,14 +2475,11 @@ impl RegisterStore {
         let (ds1_start, ds1_end) = slot_pair(schedule.discharge_start, schedule.discharge_end);
         self.write(56, schedule.raw_time_or(56, ds1_start));
         self.write(57, schedule.raw_time_or(57, ds1_end));
-        let (ds2_start, ds2_end) = if !slot2 {
-            (60, 60)
-        } else {
-            slot_pair(schedule.discharge_start_2, schedule.discharge_end_2)
-        };
+        // Discharge slot 2 (HR 44-45) on every single-phase model, as GivTCP.
+        let (ds2_start, ds2_end) = slot_pair(schedule.discharge_start_2, schedule.discharge_end_2);
         self.write(44, schedule.raw_time_or(44, ds2_start));
         self.write(45, schedule.raw_time_or(45, ds2_end));
-        let no_extended = !slot2;
+        let no_extended = !gen3_ext;
         let (ds3_s, ds3_e) = if no_extended {
             (60, 60)
         } else {
@@ -2570,7 +2567,9 @@ impl RegisterStore {
         self.write(272, schedule.discharge_target_soc as u16);
         self.write(
             275,
-            if slot2 {
+            // Per-slot targets are the 10-slot map's (the two-slot models use
+            // HR 116 / the reserve), HEM #519.
+            if gen3_ext {
                 schedule.discharge_target_soc_2 as u16
             } else {
                 0
@@ -9781,33 +9780,41 @@ mod tests {
     }
 
     #[test]
-    fn gen1_hybrid_writes_charge_slot_2_to_classic_holding_registers() {
-        // Gen1Hybrid (ARM FW century 2) uses classic HR 31-32 for charge slot 2.
-        // HR 243-244 should NOT be written.
+    fn gen1_hybrid_has_charge_slot_1_and_discharge_slots_1_and_2() {
+        // GivTCP publishes charge slot 1 and discharge slots 1-2 on a Gen 1
+        // (read.py getTimeslots, HEM #519): HR 31-32 isn't a charge slot
+        // there, and neither is HR 243-244. Extended slots don't exist.
         let mut store = RegisterStore::new(default_register_catalogue());
         let sched = sim_models::Schedule {
             charge_start: 1.0,
             charge_end: 5.0,
             charge_start_2: 10.0,
             charge_end_2: 14.0,
+            discharge_start: 17.0,
+            discharge_end: 21.0,
+            discharge_start_2: 10.0,
+            discharge_end_2: 14.0,
+            discharge_start_3: 8.0,
+            discharge_end_3: 9.0,
             enable_charge: true,
             ..Default::default()
         };
         store.project_schedule_for(&sched, "Gen1Hybrid");
 
-        // Slot 1 at HR 94-95 (always)
         assert_eq!(store.read_by_space(94, RegisterSpace::Holding), Some(100));
         assert_eq!(store.read_by_space(95, RegisterSpace::Holding), Some(500));
-
-        // Slot 2 at HR 31-32 (classic Gen1)
-        assert_eq!(store.read_by_space(31, RegisterSpace::Holding), Some(1000));
-        assert_eq!(store.read_by_space(32, RegisterSpace::Holding), Some(1400));
-
-        // HR 243-244 NOT written by Gen1 — stays at 0
+        // No charge slot 2 anywhere
+        assert_eq!(store.read_by_space(31, RegisterSpace::Holding), Some(0));
+        assert_eq!(store.read_by_space(32, RegisterSpace::Holding), Some(0));
         assert_eq!(store.read_by_space(243, RegisterSpace::Holding), Some(0));
         assert_eq!(store.read_by_space(244, RegisterSpace::Holding), Some(0));
+        // Discharge slot 2 at HR 44-45
+        assert_eq!(store.read_by_space(44, RegisterSpace::Holding), Some(1000));
+        assert_eq!(store.read_by_space(45, RegisterSpace::Holding), Some(1400));
+        // No extended slots
+        assert_eq!(store.read_by_space(276, RegisterSpace::Holding), Some(60));
+        assert_eq!(store.read_by_space(277, RegisterSpace::Holding), Some(60));
     }
-
     #[test]
     fn gen2_hybrid_has_no_charge_slot_2() {
         // Gen2Hybrid only supports 1 charge slot (HR 94-95).
@@ -9833,9 +9840,9 @@ mod tests {
     }
 
     #[test]
-    fn gen2_hybrid_has_no_discharge_slot_2_or_extended_slots() {
-        // Gen2Hybrid only supports 1 discharge slot (HR 56-57).
-        // Discharge slot 2 (HR 44-45) and slots 3-10 should be disabled (60).
+    fn gen2_hybrid_has_discharge_slot_2_but_no_extended_slots() {
+        // GivTCP publishes discharge slots 1-2 on every single-phase model
+        // (HEM #519): discharge slot 2 at HR 44-45, no slots 3-10.
         let mut store = RegisterStore::new(default_register_catalogue());
         let sched = sim_models::Schedule {
             discharge_start: 17.0,
@@ -9848,22 +9855,17 @@ mod tests {
         };
         store.project_schedule_for(&sched, "Gen2Hybrid");
 
-        // Slot 1 works normally
         assert_eq!(store.read_by_space(56, RegisterSpace::Holding), Some(1700));
         assert_eq!(store.read_by_space(57, RegisterSpace::Holding), Some(2100));
-        // Slot 2 disabled
-        assert_eq!(store.read_by_space(44, RegisterSpace::Holding), Some(60));
-        assert_eq!(store.read_by_space(45, RegisterSpace::Holding), Some(60));
-        // Extended slots also disabled
+        assert_eq!(store.read_by_space(44, RegisterSpace::Holding), Some(1000));
+        assert_eq!(store.read_by_space(45, RegisterSpace::Holding), Some(1400));
         assert_eq!(store.read_by_space(276, RegisterSpace::Holding), Some(60));
         assert_eq!(store.read_by_space(277, RegisterSpace::Holding), Some(60));
     }
-
     #[test]
-    fn ac_coupled_has_basic_charge_and_discharge_slot_1_only() {
-        // AC-coupled inverters use the basic single-phase slot map:
-        // charge slot 1 at HR 94-95 and discharge slot 1 at HR 56-57.
-        // Slot 2 / extended slots are not supported.
+    fn ac_coupled_has_charge_slot_1_and_discharge_slots_1_and_2() {
+        // GivTCP publishes charge slot 1 and discharge slots 1-2 on an AC
+        // (HEM #519): charge 94-95, discharge 56-57 and 44-45, nothing else.
         let mut store = RegisterStore::new(default_register_catalogue());
         let sched = sim_models::Schedule {
             charge_start: 1.0,
@@ -9888,19 +9890,92 @@ mod tests {
         assert_eq!(store.read_by_space(57, RegisterSpace::Holding), Some(2100));
         assert_eq!(store.read_by_space(59, RegisterSpace::Holding), Some(1));
         assert_eq!(store.read_by_space(272, RegisterSpace::Holding), Some(25));
-        // No slot 2 at any address
+        // No charge slot 2 at any address
         assert_eq!(store.read_by_space(31, RegisterSpace::Holding), Some(0));
         assert_eq!(store.read_by_space(32, RegisterSpace::Holding), Some(0));
         assert_eq!(store.read_by_space(243, RegisterSpace::Holding), Some(0));
         assert_eq!(store.read_by_space(244, RegisterSpace::Holding), Some(0));
-        assert_eq!(store.read_by_space(44, RegisterSpace::Holding), Some(60));
-        assert_eq!(store.read_by_space(45, RegisterSpace::Holding), Some(60));
-        assert_eq!(store.read_by_space(275, RegisterSpace::Holding), Some(0));
+        // Discharge slot 2 at HR 44-45
+        assert_eq!(store.read_by_space(44, RegisterSpace::Holding), Some(1000));
+        assert_eq!(store.read_by_space(45, RegisterSpace::Holding), Some(1400));
         // Extended discharge slots disabled
         assert_eq!(store.read_by_space(276, RegisterSpace::Holding), Some(60));
         assert_eq!(store.read_by_space(277, RegisterSpace::Holding), Some(60));
     }
 
+    #[test]
+    fn polar_has_charge_slot_1_and_discharge_slots_1_and_2() {
+        // GivTCP's POLAR isn't a 10-slot model (HEM #519).
+        let sched = sim_models::Schedule {
+            charge_start: 1.0,
+            charge_end: 5.0,
+            charge_start_2: 10.0,
+            charge_end_2: 14.0,
+            charge_start_3: 2.0,
+            charge_end_3: 3.0,
+            discharge_start_2: 10.0,
+            discharge_end_2: 14.0,
+            discharge_start_3: 8.0,
+            discharge_end_3: 9.0,
+            ..Default::default()
+        };
+        for polar in ["Polar5kW", "Polar4600", "Polar3600", "Polar8kW"] {
+            let mut store = RegisterStore::new(default_register_catalogue());
+            store.project_schedule_for(&sched, polar);
+            assert_eq!(
+                store.read_by_space(243, RegisterSpace::Holding),
+                Some(0),
+                "{polar}"
+            );
+            assert_eq!(
+                store.read_by_space(31, RegisterSpace::Holding),
+                Some(0),
+                "{polar}"
+            );
+            assert_eq!(
+                store.read_by_space(44, RegisterSpace::Holding),
+                Some(1000),
+                "{polar}"
+            );
+            assert_eq!(
+                store.read_by_space(276, RegisterSpace::Holding),
+                Some(60),
+                "{polar}"
+            );
+        }
+    }
+
+    /// The one-slot models hold constants at HR 31-32, not a schedule: 1/4 on
+    /// the AC and Gen 2 captures, 0/4 on Gen 1 (givenergy-modbus fork
+    /// tests/fixtures/captures, HEM #519). A schedule never moves them.
+    #[test]
+    fn one_slot_models_hold_the_captured_values_at_hr_31_32() {
+        for (inverter_type, expected) in [
+            ("ACCoupled", (1, 4)),
+            ("ACCoupled2", (1, 4)),
+            ("Gen2Hybrid", (1, 4)),
+            ("Gen1Hybrid", (0, 4)),
+        ] {
+            let mut s = PlantState::new(test_ts());
+            s.config.inverter_type = inverter_type.to_string();
+            let mut store = RegisterStore::new(default_register_catalogue());
+            store.project_from_state(&s);
+            let sched = sim_models::Schedule {
+                charge_start_2: 10.0,
+                charge_end_2: 14.0,
+                ..Default::default()
+            };
+            store.project_schedule_for(&sched, inverter_type);
+            assert_eq!(
+                (
+                    store.read_by_space(31, RegisterSpace::Holding),
+                    store.read_by_space(32, RegisterSpace::Holding)
+                ),
+                (Some(expected.0), Some(expected.1)),
+                "{inverter_type}"
+            );
+        }
+    }
     #[test]
     fn schedule_projection_keeps_enable_flags_independent_and_raw_times_exact() {
         let mut store = RegisterStore::new(default_register_catalogue());
@@ -10028,10 +10103,10 @@ mod tests {
     #[test]
     fn gen3_extended_models_skip_hr_31_32() {
         // Verify that all Gen3-era models leave HR 31-32 untouched.
+        // Polar isn't a 10-slot model to GivTCP (HEM #519): see
+        // polar_has_charge_slot_1_and_discharge_slots_1_and_2.
         for inv_type in &[
             "Gen3Hybrid",
-            "Polar8kW",
-            "Polar4600",
             "Gen3Plus5kW",
             "Gen3Plus8kW",
             "ThreePhase",
@@ -10041,8 +10116,6 @@ mod tests {
             "AllInOne",
             "Gen3HvHybrid8kW",
             "AIOHybrid8kW",
-            "Polar5kW",
-            "Polar8kW",
             "EMS",
             "Gateway12kW",
         ] {
