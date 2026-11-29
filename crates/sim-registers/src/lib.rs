@@ -173,22 +173,26 @@ fn cell_voltage_factor(module_index: usize, cell_index: usize) -> f64 {
     1.0 + (frac * 2.0 - 1.0) * 0.01 // [0.99, 1.01]
 }
 
-/// Returns true for inverter types that use Gen3 extended register mapping for
-/// charge slot 2 (HR 243-244 instead of classic HR 31-32).
+/// Returns true for inverter types served the 10-slot schedule map: charge
+/// slot 2 at HR 243-244, slots 3-10 and the per-slot targets (HR 242+, 272+).
 ///
-/// Gen3/AIO/HV-Gen3/Gen4 models: charge slot 2 lives at HR 243-244.
-/// Gen1 hybrids: charge slot 2 lives at classic HR 31-32.
-/// Three-phase models: slots 1-2 mirror to HR 1113-1116 (and HR 243-244 in the
-/// extended block), but never use HR 31-32 for scheduling.
-/// AC-coupled models: only 1 basic charge/discharge slot (HR 94-95 / HR 56-57), no slot 2 at all.
+/// GivTCP publishes charge slot 1 and discharge slots 1-2 on Gen 1, Gen 2,
+/// AC-coupled and Polar, and the 10-slot map on everything else (read.py
+/// getTimeslots, HEM #519). Gen 3 Plus isn't a GivTCP model; HEM gives it the
+/// two-slot map ([`uses_hr31_charge_slot_2`]). Three-phase mirrors slots 1-2
+/// to HR 1113-1116 as well.
 fn uses_gen3_extended_slots(inverter_type: &str) -> bool {
-    // GivTCP publishes charge slot 1 and discharge slots 1-2 on Gen 1, Gen 2,
-    // AC-coupled and Polar, and the 10-slot map (charge slot 2 at HR 243-244)
-    // on everything else (read.py getTimeslots, HEM #519).
     !(matches!(
         inverter_type,
         "Gen1Hybrid" | "Gen2Hybrid" | "ACCoupled" | "ACCoupled2"
-    ) || inverter_type.starts_with("Polar"))
+    ) || inverter_type.starts_with("Polar")
+        || uses_hr31_charge_slot_2(inverter_type))
+}
+
+/// The two-slot map, charge slot 2 at HR 31-32: Gen 3 Plus only, as HEM
+/// (`DeviceType::uses_hr31_charge_slot_2`).
+fn uses_hr31_charge_slot_2(inverter_type: &str) -> bool {
+    inverter_type.starts_with("Gen3Plus")
 }
 
 /// What a one-slot model holds at HR 31-32, which isn't a charge slot there:
@@ -2441,34 +2445,46 @@ impl RegisterStore {
         self.write(95, schedule.raw_time_or(95, cs1_end));
         let (cs2_start, cs2_end) = slot_pair(schedule.charge_start_2, schedule.charge_end_2);
         if gen3_ext {
-            // The 10-slot map stores charge slot 2 at HR 243-244. HR 31-32
-            // isn't a charge slot on any model here (HEM #519): the one-slot
-            // models keep constants there, set by `project_from_state`.
+            // The 10-slot map stores charge slot 2 at HR 243-244.
             self.write(243, schedule.raw_time_or(243, cs2_start));
             self.write(244, schedule.raw_time_or(244, cs2_end));
+        } else if uses_hr31_charge_slot_2(inverter_type) {
+            // The two-slot map (Gen 3 Plus) keeps it at HR 31-32. The one-slot
+            // models keep constants there instead, set by `project_from_state`
+            // (HEM #519).
+            self.write(31, schedule.raw_time_or(31, cs2_start));
+            self.write(32, schedule.raw_time_or(32, cs2_end));
         }
-        let (cs3_s, cs3_e) = slot_pair(schedule.charge_start_3, schedule.charge_end_3);
+        // Charge slots 3-10 exist only on the 10-slot map.
+        let ten_slot_pair = |start: f64, end: f64| {
+            if gen3_ext {
+                slot_pair(start, end)
+            } else {
+                (60, 60)
+            }
+        };
+        let (cs3_s, cs3_e) = ten_slot_pair(schedule.charge_start_3, schedule.charge_end_3);
         self.write(246, schedule.raw_time_or(246, cs3_s));
         self.write(247, schedule.raw_time_or(247, cs3_e));
-        let (cs4_s, cs4_e) = slot_pair(schedule.charge_start_4, schedule.charge_end_4);
+        let (cs4_s, cs4_e) = ten_slot_pair(schedule.charge_start_4, schedule.charge_end_4);
         self.write(249, schedule.raw_time_or(249, cs4_s));
         self.write(250, schedule.raw_time_or(250, cs4_e));
-        let (cs5_s, cs5_e) = slot_pair(schedule.charge_start_5, schedule.charge_end_5);
+        let (cs5_s, cs5_e) = ten_slot_pair(schedule.charge_start_5, schedule.charge_end_5);
         self.write(252, schedule.raw_time_or(252, cs5_s));
         self.write(253, schedule.raw_time_or(253, cs5_e));
-        let (cs6_s, cs6_e) = slot_pair(schedule.charge_start_6, schedule.charge_end_6);
+        let (cs6_s, cs6_e) = ten_slot_pair(schedule.charge_start_6, schedule.charge_end_6);
         self.write(255, schedule.raw_time_or(255, cs6_s));
         self.write(256, schedule.raw_time_or(256, cs6_e));
-        let (cs7_s, cs7_e) = slot_pair(schedule.charge_start_7, schedule.charge_end_7);
+        let (cs7_s, cs7_e) = ten_slot_pair(schedule.charge_start_7, schedule.charge_end_7);
         self.write(258, schedule.raw_time_or(258, cs7_s));
         self.write(259, schedule.raw_time_or(259, cs7_e));
-        let (cs8_s, cs8_e) = slot_pair(schedule.charge_start_8, schedule.charge_end_8);
+        let (cs8_s, cs8_e) = ten_slot_pair(schedule.charge_start_8, schedule.charge_end_8);
         self.write(261, schedule.raw_time_or(261, cs8_s));
         self.write(262, schedule.raw_time_or(262, cs8_e));
-        let (cs9_s, cs9_e) = slot_pair(schedule.charge_start_9, schedule.charge_end_9);
+        let (cs9_s, cs9_e) = ten_slot_pair(schedule.charge_start_9, schedule.charge_end_9);
         self.write(264, schedule.raw_time_or(264, cs9_s));
         self.write(265, schedule.raw_time_or(265, cs9_e));
-        let (cs10_s, cs10_e) = slot_pair(schedule.charge_start_10, schedule.charge_end_10);
+        let (cs10_s, cs10_e) = ten_slot_pair(schedule.charge_start_10, schedule.charge_end_10);
         self.write(267, schedule.raw_time_or(267, cs10_s));
         self.write(268, schedule.raw_time_or(268, cs10_e));
 
@@ -2547,16 +2563,19 @@ impl RegisterStore {
         self.write(59, if discharge_enabled { 1 } else { 0 });
 
         self.write(116, schedule.charge_target_soc as u16);
-        self.write(242, schedule.charge_target_soc as u16);
-        self.write(245, schedule.charge_target_soc_2 as u16);
-        self.write(248, schedule.charge_target_soc_3 as u16);
-        self.write(251, schedule.charge_target_soc_4 as u16);
-        self.write(254, schedule.charge_target_soc_5 as u16);
-        self.write(257, schedule.charge_target_soc_6 as u16);
-        self.write(260, schedule.charge_target_soc_7 as u16);
-        self.write(263, schedule.charge_target_soc_8 as u16);
-        self.write(266, schedule.charge_target_soc_9 as u16);
-        self.write(269, schedule.charge_target_soc_10 as u16);
+        // Per-slot targets are the 10-slot map's; the two-slot models use
+        // HR 116 (HEM #519).
+        let per_slot = |soc: f64| if gen3_ext { soc as u16 } else { 0 };
+        self.write(242, per_slot(schedule.charge_target_soc));
+        self.write(245, per_slot(schedule.charge_target_soc_2));
+        self.write(248, per_slot(schedule.charge_target_soc_3));
+        self.write(251, per_slot(schedule.charge_target_soc_4));
+        self.write(254, per_slot(schedule.charge_target_soc_5));
+        self.write(257, per_slot(schedule.charge_target_soc_6));
+        self.write(260, per_slot(schedule.charge_target_soc_7));
+        self.write(263, per_slot(schedule.charge_target_soc_8));
+        self.write(266, per_slot(schedule.charge_target_soc_9));
+        self.write(269, per_slot(schedule.charge_target_soc_10));
         // TPH charge control mirrors (HR 1109/1111/1112) only apply to
         // three-phase inverters — a Gateway has no three-phase control bank.
         if is_three_phase_inverter(inverter_type) {
@@ -2564,7 +2583,7 @@ impl RegisterStore {
             self.write(1109, 4);
             self.write(1112, if charge_enabled { 1 } else { 0 });
         }
-        self.write(272, schedule.discharge_target_soc as u16);
+        self.write(272, per_slot(schedule.discharge_target_soc));
         self.write(
             275,
             // Per-slot targets are the 10-slot map's (the two-slot models use
@@ -9889,7 +9908,8 @@ mod tests {
         assert_eq!(store.read_by_space(56, RegisterSpace::Holding), Some(1700));
         assert_eq!(store.read_by_space(57, RegisterSpace::Holding), Some(2100));
         assert_eq!(store.read_by_space(59, RegisterSpace::Holding), Some(1));
-        assert_eq!(store.read_by_space(272, RegisterSpace::Holding), Some(25));
+        // No per-slot targets: they are the 10-slot map's (HEM #519)
+        assert_eq!(store.read_by_space(272, RegisterSpace::Holding), Some(0));
         // No charge slot 2 at any address
         assert_eq!(store.read_by_space(31, RegisterSpace::Holding), Some(0));
         assert_eq!(store.read_by_space(32, RegisterSpace::Holding), Some(0));
@@ -9942,6 +9962,79 @@ mod tests {
                 Some(60),
                 "{polar}"
             );
+        }
+    }
+
+    /// Charge slots 3-10 and every per-slot target are the 10-slot map's: the
+    /// one-slot models (and Polar) serve none of them (HEM #519).
+    #[test]
+    fn one_slot_models_serve_no_ten_slot_registers() {
+        let sched = sim_models::Schedule {
+            charge_start_3: 2.0,
+            charge_end_3: 3.0,
+            charge_target_soc: 80.0,
+            charge_target_soc_3: 70.0,
+            discharge_target_soc: 25.0,
+            discharge_target_soc_2: 30.0,
+            ..Default::default()
+        };
+        for inverter_type in [
+            "ACCoupled",
+            "ACCoupled2",
+            "Gen1Hybrid",
+            "Gen2Hybrid",
+            "Polar5kW",
+        ] {
+            let mut store = RegisterStore::new(default_register_catalogue());
+            store.project_schedule_for(&sched, inverter_type);
+            for (reg, expected) in [(246, 60), (247, 60), (242, 0), (248, 0), (272, 0), (275, 0)] {
+                assert_eq!(
+                    store.read_by_space(reg, RegisterSpace::Holding),
+                    Some(expected),
+                    "{inverter_type} HR {reg}"
+                );
+            }
+            // The global target still applies.
+            assert_eq!(
+                store.read_by_space(116, RegisterSpace::Holding),
+                Some(80),
+                "{inverter_type}"
+            );
+        }
+    }
+
+    /// Gen 3 Plus isn't a GivTCP model; HEM gives it the two-slot map, charge
+    /// slot 2 at HR 31-32 and no 10-slot block, and so does the simulator.
+    #[test]
+    fn gen3_plus_serves_the_two_slot_map() {
+        let sched = sim_models::Schedule {
+            charge_start_2: 10.0,
+            charge_end_2: 14.0,
+            charge_start_3: 2.0,
+            charge_end_3: 3.0,
+            discharge_start_2: 16.0,
+            discharge_end_2: 19.0,
+            ..Default::default()
+        };
+        for inverter_type in ["Gen3Plus5kW", "Gen3Plus8kW"] {
+            let mut s = PlantState::new(test_ts());
+            s.config.inverter_type = inverter_type.to_string();
+            let mut store = RegisterStore::new(default_register_catalogue());
+            store.project_from_state(&s);
+            store.project_schedule_for(&sched, inverter_type);
+            let read = |reg| store.read_by_space(reg, RegisterSpace::Holding);
+            assert_eq!(
+                (read(31), read(32)),
+                (Some(1000), Some(1400)),
+                "{inverter_type}"
+            );
+            assert_eq!(
+                (read(44), read(45)),
+                (Some(1600), Some(1900)),
+                "{inverter_type}"
+            );
+            assert_eq!(read(243), Some(0), "{inverter_type}");
+            assert_eq!(read(246), Some(60), "{inverter_type}");
         }
     }
 
@@ -10107,8 +10200,6 @@ mod tests {
         // polar_has_charge_slot_1_and_discharge_slots_1_and_2.
         for inv_type in &[
             "Gen3Hybrid",
-            "Gen3Plus5kW",
-            "Gen3Plus8kW",
             "ThreePhase",
             "ThreePhase8kW",
             "ThreePhase10kW",
