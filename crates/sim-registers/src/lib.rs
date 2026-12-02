@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 /// Offset for holding register keys in the flat store.
 const HOLDING_OFFSET: u32 = 10000;
 
+/// Default of the three-phase HR 1063 `export_power_rate`: 100.0 % in 0.1 % units.
+const EXPORT_POWER_RATE_DEFAULT: u16 = 1000;
+
 // ---------------------------------------------------------------------------
 // Register definition
 // ---------------------------------------------------------------------------
@@ -238,6 +241,13 @@ fn is_gateway_inverter(inverter_type: &str) -> bool {
     inverter_type.starts_with("Gateway")
 }
 
+/// A temperature in degrees Celsius as a signed int16 deci-degree register
+/// word (two's complement below zero), as the reference library decodes the
+/// battery and inverter temperatures.
+fn deci_celsius_word(celsius: f64) -> u16 {
+    (celsius * 10.0).round().clamp(-32768.0, 32767.0) as i16 as u16
+}
+
 /// Pack a serial into the five registers that carry it: 10 Latin-1 characters,
 /// two per register, high byte first, space-padded (longer strings are cut).
 /// Shared by HR 8-12, the LV BMS (IR 110-114) and the HV BMU (IR 114-118).
@@ -274,7 +284,12 @@ fn hv_bmu_serial(battery: &sim_models::BatteryState, module_index: usize, cells:
 impl RegisterStore {
     /// Create a store pre-populated from the given register definitions.
     pub fn new(defs: Vec<RegisterDef>) -> Self {
-        let values = defs.iter().map(|d| (d.store_key(), 0u16)).collect();
+        let mut values: std::collections::HashMap<u32, u16> =
+            defs.iter().map(|d| (d.store_key(), 0u16)).collect();
+        // HR 1063 `export_power_rate` defaults to 100.0 % (raw 1000).
+        if let Some(v) = values.get_mut(&(1063 + HOLDING_OFFSET)) {
+            *v = EXPORT_POWER_RATE_DEFAULT;
+        }
         Self {
             values,
             defs,
@@ -1611,18 +1626,22 @@ impl RegisterStore {
                 "inverter_ac_power" => Some(state.inverter.ac_power_w),
                 "inverter_export_limit_w" => Some(state.inverter.export_limit_w),
                 "inverter_temperature" => Some(state.inverter.temperature_celsius),
-                // HR 1063 (three-phase / HV / AIO): grid port max export power
-                // (`p_export_limit`), wired with deci scaling (×0.1). The
-                // generic (eng / scaling_factor) computation at the bottom of
-                // this match would overflow u16 for realistic watt values
-                // (5000W → raw 50000), so emit the raw deci value explicitly.
-                // Clamps to 65535 dW = 6553.5 W, matching the GivEnergy
-                // 16-bit register ceiling and the givenergy-modbus `max=6500`.
-                "tph_hr_p_export_limit" => {
-                    let raw = (state.inverter.export_limit_w * 10.0)
-                        .round()
-                        .clamp(0.0, 65535.0) as u16;
+                // HR 1102 (three-phase `export_power_limit`): raw watts, no
+                // scaling. Clamped to 65534 so a valid limit never reads as
+                // the 0xFFFF "unset" pattern. HR 1063 (`export_power_rate`,
+                // a percentage) is not projected: it keeps what a client
+                // wrote.
+                "tph_hr_export_power_limit" => {
+                    let raw = state.inverter.export_limit_w.round().clamp(0.0, 65534.0) as u16;
                     self.values.insert(key, raw);
+                    continue;
+                }
+                // HR 1103 (three-phase `enable_export_limit`): 1 while the
+                // configured limit is applied, 0 once a client has disabled
+                // it. A configured 0 W is a zero-export limit, still enabled.
+                "tph_hr_enable_export_limit" => {
+                    self.values
+                        .insert(key, state.inverter.export_limit_enabled as u16);
                     continue;
                 }
                 // HR 2071 (EMS / EmsCommercial): export power limit in raw watts.
@@ -1943,7 +1962,11 @@ impl RegisterStore {
                 "tph_ir_v_inv_bus" => Some(380.0),
                 "tph_ir_i_battery" => {
                     let amps = -(state.total_battery_power_kw() * 1000.0 / hv_battery_v);
-                    self.values.insert(key, (amps * 10.0) as i16 as u16);
+                    // C.int16 / C.centi: 0.01 A units, negative = charging.
+                    self.values.insert(
+                        key,
+                        (amps * 100.0).round().clamp(-32768.0, 32767.0) as i16 as u16,
+                    );
                     continue;
                 }
                 "tph_ir_f_nominal_eps" => Some(if state.enable_eps { 50.0 } else { 0.0 }),
@@ -2100,10 +2123,18 @@ impl RegisterStore {
             };
 
             if let Some(eng) = engineering {
-                let raw = if def.scaling_factor > 0.0 {
-                    (eng / def.scaling_factor).round() as u16
+                let scaled = if def.scaling_factor > 0.0 {
+                    (eng / def.scaling_factor).round()
                 } else {
-                    eng.round() as u16
+                    eng.round()
+                };
+                // A signed register carries its value as two's complement. A
+                // bare `as u16` saturates negatives to 0 in Rust, so a
+                // sub-zero temperature used to read 0.0 C.
+                let raw = if def.typ == RegisterType::S16 {
+                    scaled as i16 as u16
+                } else {
+                    scaled as u16
                 };
                 self.values.insert(key, raw);
             }
@@ -2800,7 +2831,8 @@ impl RegisterStore {
         }
 
         // Cell group temperatures: IR 76-79 (0.1 °C)
-        let temp_deci = (battery.temperature_celsius * 10.0).round() as u16;
+        // Signed int16 deci-degrees (two's complement below zero).
+        let temp_deci = deci_celsius_word(battery.temperature_celsius);
         for i in 0..4 {
             regs[16 + i] = temp_deci; // IR 76+i
         }
@@ -2864,7 +2896,10 @@ impl RegisterStore {
         // t_max: IR 103 (0.1 °C)
         regs[43] = temp_deci;
         // t_min: IR 104 (0.1 °C)
-        regs[44] = (temp_deci as f64 * 0.98).round() as u16;
+        // 2 % below t_max in magnitude-of-the-signed-value terms, so t_min
+        // never exceeds t_max whichever side of zero the pack is on.
+        let t_min = battery.temperature_celsius - battery.temperature_celsius.abs() * 0.02;
+        regs[44] = deci_celsius_word(t_min);
 
         // IR 105: e_battery_discharge_total (uint16, ×0.1 kWh)
         // IR 106: e_battery_charge_total (uint16, ×0.1 kWh)
@@ -3024,8 +3059,8 @@ impl RegisterStore {
             *reg = (base_mv * cell_voltage_factor(module_index, i)).round() as u16; // IR 60+i
         }
 
-        // IR 90-113: 24 cell temperatures (deci °C)
-        let temp_deci = (battery.temperature_celsius * 10.0).round() as u16;
+        // IR 90-113: 24 cell temperatures (signed int16 deci-degrees)
+        let temp_deci = deci_celsius_word(battery.temperature_celsius);
         for i in 0..cells {
             if 30 + i < 60 {
                 regs[30 + i] = temp_deci; // IR 90+i
@@ -5398,6 +5433,28 @@ pub fn default_register_catalogue() -> Vec<RegisterDef> {
             access: ReadWrite,
             space: Holding,
         },
+        // HR 1102/1103: the three-phase export limit proper. 1102
+        // `export_power_limit` is a plain uint16 of WATTS (no scaling) and
+        // 1103 `enable_export_limit` switches it on (GivTCP publishes
+        // `Export_Limit` as 1102 when 1103 is set, else the inverter max).
+        RegisterDef {
+            address: 1102,
+            name: "tph_hr_export_power_limit".into(),
+            category: C::Inverter,
+            typ: T::U16,
+            scaling_factor: 1.0,
+            access: ReadWrite,
+            space: Holding,
+        },
+        RegisterDef {
+            address: 1103,
+            name: "tph_hr_enable_export_limit".into(),
+            category: C::Inverter,
+            typ: T::U16,
+            scaling_factor: 1.0,
+            access: ReadWrite,
+            space: Holding,
+        },
         RegisterDef {
             address: 1108,
             name: "tph_battery_discharge_limit_ac".into(),
@@ -5639,16 +5696,16 @@ pub fn default_register_catalogue() -> Vec<RegisterDef> {
             access: ReadOnly,
             space: Input,
         },
-        // HR 1063: Three-phase / HV grid port max export power
-        // (`p_export_limit` in givenergy-modbus model/inverter_threephase.py
-        // and giv_tcp model/threephase.py). C.deci scaling = ×0.1 (one decimal
-        // place of watts). Range per givenergy-modbus is `max=6500`. Read/write
-        // on the wire — clients such as giv_tcp and the GivEnergy portal send
-        // a WriteHoldingRegisterRequest to this address when the user changes
-        // the export limit in the GUI.
+        // HR 1063: three-phase `export_power_rate` (givenergy-modbus
+        // model/inverter_threephase.py, v4.1.6 `BackflowPowerRateSet`): the
+        // export cap as a percentage of rated power in 0.1 % units, raw
+        // 0..=1000 (C.deci, max 100.0). NOT a power in watts; it is a plain
+        // read/write register that round-trips and is not tied to the
+        // export limit below. Default 1000 (100.0 %), seeded in
+        // `RegisterStore::new`.
         RegisterDef {
             address: 1063,
-            name: "tph_hr_p_export_limit".into(),
+            name: "tph_hr_export_power_rate".into(),
             category: C::Inverter,
             typ: T::U16,
             scaling_factor: 0.1,
@@ -5849,7 +5906,7 @@ pub fn default_register_catalogue() -> Vec<RegisterDef> {
             address: 1128,
             name: "tph_ir_t_inverter".into(),
             category: C::Inverter,
-            typ: T::U16,
+            typ: T::S16,
             scaling_factor: 0.1,
             access: ReadOnly,
             space: Input,
@@ -5858,7 +5915,7 @@ pub fn default_register_catalogue() -> Vec<RegisterDef> {
             address: 1129,
             name: "tph_ir_t_boost".into(),
             category: C::Inverter,
-            typ: T::U16,
+            typ: T::S16,
             scaling_factor: 0.1,
             access: ReadOnly,
             space: Input,
@@ -5867,7 +5924,7 @@ pub fn default_register_catalogue() -> Vec<RegisterDef> {
             address: 1130,
             name: "tph_ir_t_buck_boost".into(),
             category: C::Inverter,
-            typ: T::U16,
+            typ: T::S16,
             scaling_factor: 0.1,
             access: ReadOnly,
             space: Input,
@@ -5959,7 +6016,7 @@ pub fn default_register_catalogue() -> Vec<RegisterDef> {
             name: "tph_ir_i_battery".into(),
             category: C::Battery,
             typ: T::S16,
-            scaling_factor: 0.1,
+            scaling_factor: 0.01,
             access: ReadOnly,
             space: Input,
         },
@@ -9581,45 +9638,300 @@ mod tests {
     }
 
     #[test]
-    fn threephase_hr_1063_p_export_limit_uses_deci_scaling() {
-        // Three-phase / HV / AIO grid port max export power at HR 1063
-        // (`p_export_limit`). givenergy-modbus & giv_tcp both model this as
-        // C.deci (×0.1). The raw register value is therefore watts × 10.
+    fn threephase_hr_1063_is_export_power_rate_not_the_export_limit() {
+        // HR 1063 is `export_power_rate` (givenergy-modbus
+        // inverter_threephase.py): a percentage of rated power in 0.1 % units,
+        // raw 0..=1000, default 100.0 % = 1000. It is a plain read/write
+        // register with no tie to the export limit.
         let mut s = three_phase_11kw_state();
-        // 7000 W × 10 = 70000 — exceeds u16, must be clamped to 65535.
-        s.inverter.export_limit_w = 7000.0;
         let mut store = RegisterStore::new(default_register_catalogue());
         store.project_from_state(&s);
-
         assert_eq!(
             store.read_by_space(1063, RegisterSpace::Holding),
-            Some(65535),
-            "HR 1063 must clamp to u16 ceiling (65535 dW = 6553.5 W)"
+            Some(1000),
+            "a fresh three-phase plant exports at 100.0 % (raw 1000)"
         );
 
-        // Within range, the deci encoding round-trips exactly.
+        // The export limit in watts must not leak into HR 1063.
         s.inverter.export_limit_w = 3600.0;
         store.project_from_state(&s);
         assert_eq!(
             store.read_by_space(1063, RegisterSpace::Holding),
-            Some(36000),
-            "HR 1063 raw value should be watts × 10 (deci scaling)"
+            Some(1000),
+            "HR 1063 does not follow the export limit"
         );
 
-        // Zero limit is allowed (no export).
-        s.inverter.export_limit_w = 0.0;
+        // A write round-trips and survives re-projection.
+        assert!(store.write(1063, 755), "HR 1063 must accept writes");
         store.project_from_state(&s);
         assert_eq!(
             store.read_by_space(1063, RegisterSpace::Holding),
-            Some(0),
-            "HR 1063 raw value should be 0 when export limit is 0 W"
+            Some(755),
+            "HR 1063 keeps what a client wrote"
         );
 
-        // Verify the catalogue entry is exposed as ReadWrite so Modbus
-        // clients (and the GUI's set command) can change it.
+        // 0 % is a legitimate value and is kept, not reset to the default.
+        assert!(store.write(1063, 0));
+        store.project_from_state(&s);
+        assert_eq!(store.read_by_space(1063, RegisterSpace::Holding), Some(0));
+    }
+
+    #[test]
+    fn threephase_hr_1102_export_power_limit_is_raw_watts() {
+        // HR 1102 `export_power_limit` is a plain uint16 of watts
+        // (givenergy-modbus inverter_threephase.py; GivTCP's
+        // tests/test_export_limit.py replays HR1102 = 17000).
+        let mut s = three_phase_11kw_state();
+        s.inverter.export_limit_w = 17000.0;
+        let mut store = RegisterStore::new(default_register_catalogue());
+        store.project_from_state(&s);
+        assert_eq!(
+            store.read_by_space(1102, RegisterSpace::Holding),
+            Some(17000),
+            "no scaling: raw watts"
+        );
+
+        s.inverter.export_limit_w = 3600.4;
+        store.project_from_state(&s);
+        assert_eq!(
+            store.read_by_space(1102, RegisterSpace::Holding),
+            Some(3600)
+        );
+
+        s.inverter.export_limit_w = 0.0;
+        store.project_from_state(&s);
+        assert_eq!(store.read_by_space(1102, RegisterSpace::Holding), Some(0));
+
+        // Above the u16 range it clamps, and never produces 0xFFFF from a
+        // valid limit.
+        s.inverter.export_limit_w = 70000.0;
+        store.project_from_state(&s);
+        assert_eq!(
+            store.read_by_space(1102, RegisterSpace::Holding),
+            Some(65534),
+            "clamped below the 0xFFFF sentinel"
+        );
+        s.inverter.export_limit_w = 65535.0;
+        store.project_from_state(&s);
+        assert_eq!(
+            store.read_by_space(1102, RegisterSpace::Holding),
+            Some(65534)
+        );
+
+        // Negative or NaN limits cannot occur through the commands, but must
+        // not wrap.
+        s.inverter.export_limit_w = -5.0;
+        store.project_from_state(&s);
+        assert_eq!(store.read_by_space(1102, RegisterSpace::Holding), Some(0));
+
+        assert!(store.write(1102, 5000), "HR 1102 must accept writes");
+    }
+
+    #[test]
+    fn threephase_hr_1103_enable_export_limit_follows_the_state_flag() {
+        // HR 1103 `enable_export_limit` (bool). The simulator carries the
+        // flag as `inverter.export_limit_enabled` (default: enabled, so a
+        // fresh plant's configured limit is active); a configured limit of
+        // 0 W is still a limit (zero export), not "no limit".
+        let mut s = three_phase_11kw_state();
+        let mut store = RegisterStore::new(default_register_catalogue());
+        store.project_from_state(&s);
+        assert!(s.inverter.export_limit_enabled);
+        assert_eq!(store.read_by_space(1103, RegisterSpace::Holding), Some(1));
+
+        s.inverter.export_limit_w = 0.0;
+        store.project_from_state(&s);
+        assert_eq!(
+            store.read_by_space(1103, RegisterSpace::Holding),
+            Some(1),
+            "0 W is a zero-export limit, still enabled"
+        );
+
+        s.inverter.export_limit_enabled = false;
+        store.project_from_state(&s);
+        assert_eq!(store.read_by_space(1103, RegisterSpace::Holding), Some(0));
+
+        assert!(store.write(1103, 1), "HR 1103 must accept writes");
+    }
+
+    #[test]
+    fn threephase_export_limit_registers_sit_inside_the_polled_1080_1124_block() {
+        // HEM polls HR 1080-1124 as one block; 1102/1103 must be catalogued
+        // so the block read serves them and single-phase devices refuse them.
+        let store = RegisterStore::new(default_register_catalogue());
+        for addr in [1063u16, 1102, 1103] {
+            assert!(
+                store.has_any_def_in_range(addr, 1, RegisterSpace::Holding),
+                "HR {addr} must be catalogued"
+            );
+        }
+        assert!(store.has_any_def_in_range(1080, 45, RegisterSpace::Holding));
+    }
+
+    #[test]
+    fn single_phase_devices_have_no_export_limit_pair_at_1102_1103() {
+        let mut s = PlantState::new(test_ts());
+        s.config.inverter_type = "Gen3Hybrid".to_string();
+        let mut store = RegisterStore::new(default_register_catalogue());
+        store.project_from_state(&s);
+        assert!(!store.write(1102, 5000));
+        assert!(!store.write(1103, 1));
+        assert!(!store.write(1063, 500));
+    }
+
+    #[test]
+    fn threephase_ir_1140_battery_current_is_centi_amps_negative_when_charging() {
+        // givenergy-modbus: IR 1140 `i_battery` is C.int16 / C.centi
+        // (field-confirmed on a GIV-3HY-11 HV capture). Same sign as the
+        // single-phase IR 51 it shadows: negative = charging.
+        let mut s = three_phase_11kw_state();
+        s.batteries[0].soc_percent = 62.0;
+        s.batteries[0].voltage_v = 77.4;
+        s.batteries[0].power_kw = 1.5; // charging
+        s.sync_battery_from_vec();
+        let mut store = RegisterStore::new(default_register_catalogue());
+        store.project_from_state(&s);
+        let raw = store.read_by_space(1140, RegisterSpace::Input).unwrap() as i16;
+        // 1500 W / 77.4 V = 19.38 A, charging -> -1938 in 0.01 A units.
         assert!(
-            store.write(1063, 12345),
-            "HR 1063 (tph_hr_p_export_limit) must accept writes"
+            (raw + 1938).abs() <= 1,
+            "IR 1140 should be about -1938 (centi-amps), got {raw}"
+        );
+
+        s.batteries[0].power_kw = -1.5; // discharging
+        s.sync_battery_from_vec();
+        store.project_from_state(&s);
+        let raw = store.read_by_space(1140, RegisterSpace::Input).unwrap() as i16;
+        assert!((raw - 1938).abs() <= 1, "discharge is positive, got {raw}");
+
+        s.batteries[0].power_kw = 0.0;
+        s.sync_battery_from_vec();
+        store.project_from_state(&s);
+        assert_eq!(store.read_by_space(1140, RegisterSpace::Input), Some(0));
+    }
+
+    /// Two's-complement raw word for a temperature in deci-degrees.
+    fn deci_word(celsius: f64) -> u16 {
+        (celsius * 10.0).round() as i16 as u16
+    }
+
+    #[test]
+    fn sub_zero_temperatures_are_served_as_twos_complement_single_phase() {
+        // The library decodes inverter heatsink IR 41, charger IR 55 and
+        // battery IR 56 as signed int16 deci-degrees. A negative f64 cast
+        // straight to u16 saturates to 0 in Rust, so these used to read 0.
+        let mut s = PlantState::new(test_ts());
+        s.config.inverter_type = "Gen3Hybrid".to_string();
+        s.inverter.temperature_celsius = -3.5;
+        for b in s.batteries.iter_mut() {
+            b.temperature_celsius = -3.5;
+        }
+        s.sync_battery_from_vec();
+        let mut store = RegisterStore::new(default_register_catalogue());
+        store.project_from_state(&s);
+
+        let want = deci_word(-3.5);
+        assert_eq!(want, 0xFFDD, "sanity: -35 as two's complement");
+        for (addr, name) in [
+            (41u16, "t_inverter_heatsink"),
+            (55, "t_charger"),
+            (56, "t_battery"),
+        ] {
+            assert_eq!(
+                store.read_by_space(addr, RegisterSpace::Input),
+                Some(want),
+                "IR {addr} ({name}) must be two's complement"
+            );
+        }
+        // A positive temperature is unchanged.
+        s.inverter.temperature_celsius = 35.0;
+        store.project_from_state(&s);
+        assert_eq!(store.read_by_space(41, RegisterSpace::Input), Some(350));
+    }
+
+    #[test]
+    fn sub_zero_temperatures_are_served_as_twos_complement_three_phase() {
+        // IR 1128 t_inverter (and the boost / buck-boost pair) are int16 deci.
+        let mut s = three_phase_11kw_state();
+        s.inverter.temperature_celsius = -3.5;
+        let mut store = RegisterStore::new(default_register_catalogue());
+        store.project_from_state(&s);
+        assert_eq!(
+            store.read_by_space(1128, RegisterSpace::Input),
+            Some(deci_word(-3.5)),
+            "IR 1128 t_inverter"
+        );
+        assert_eq!(
+            store.read_by_space(1129, RegisterSpace::Input),
+            Some(deci_word(-5.5)),
+            "IR 1129 t_boost"
+        );
+        assert_eq!(
+            store.read_by_space(1130, RegisterSpace::Input),
+            Some(deci_word(-0.5)),
+            "IR 1130 t_buck_boost"
+        );
+        let defs = default_register_catalogue();
+        for addr in [1128u16, 1129, 1130, 1140] {
+            let d = defs
+                .iter()
+                .find(|d| d.address == addr && d.space == RegisterSpace::Input)
+                .unwrap();
+            assert_eq!(d.typ, RegisterType::S16, "IR {addr} is declared S16");
+        }
+    }
+
+    #[test]
+    fn sub_zero_temperatures_are_served_as_twos_complement_on_lv_bms() {
+        // LV BMS: cell group temps IR 76-79, t_bms_mosfet IR 81, t_max /
+        // t_min IR 103/104 are all signed int16 deci-degrees.
+        let mut s = PlantState::new(test_ts());
+        s.batteries[0].temperature_celsius = -3.5;
+        let store = RegisterStore::new(default_register_catalogue());
+        let regs = store.project_battery_bms(&s.batteries[0], 0);
+        let want = deci_word(-3.5);
+        for ir in [76usize, 77, 78, 79, 81, 103] {
+            assert_eq!(regs[ir - 60], want, "BMS IR {ir}");
+        }
+        // t_min is at or below t_max.
+        let t_max = regs[103 - 60] as i16;
+        let t_min = regs[104 - 60] as i16;
+        assert!(
+            t_min <= t_max,
+            "t_min {t_min} must not exceed t_max {t_max}"
+        );
+        assert!(t_min < 0, "t_min stays sub-zero, got {t_min}");
+
+        // Unchanged for a warm battery.
+        s.batteries[0].temperature_celsius = 25.0;
+        let regs = store.project_battery_bms(&s.batteries[0], 0);
+        assert_eq!(regs[76 - 60], 250);
+        assert_eq!(regs[104 - 60], 245);
+    }
+
+    #[test]
+    fn sub_zero_temperatures_are_served_as_twos_complement_on_hv_bmu() {
+        // HV BMU t_cell_01..24 at IR 90-113 are signed int16 deci-degrees.
+        let mut s = PlantState::new(test_ts());
+        s.batteries[0].temperature_celsius = -3.5;
+        let store = RegisterStore::new(default_register_catalogue());
+        let regs = store.project_battery_bmu(&s.batteries[0], 0);
+        let want = deci_word(-3.5);
+        for ir in 90usize..=113 {
+            assert_eq!(regs[ir - 60], want, "BMU IR {ir}");
+        }
+    }
+
+    #[test]
+    fn sub_zero_temperatures_are_served_as_twos_complement_on_ems() {
+        let mut s = PlantState::new(test_ts());
+        s.config.inverter_type = "EMS".to_string();
+        s.inverter.temperature_celsius = -3.5;
+        let mut store = RegisterStore::new(default_register_catalogue());
+        store.project_from_state(&s);
+        assert_eq!(
+            store.read_by_space(2062, RegisterSpace::Input),
+            Some(deci_word(-3.5))
         );
     }
 
@@ -10731,7 +11043,7 @@ mod tests {
         // Three-phase control bank — every write must be rejected.
         assert!(
             !store.write(1063, 36000),
-            "HR 1063 (TPH export limit) must reject"
+            "HR 1063 (TPH export power rate) must reject"
         );
         assert!(
             !store.write(1078, 10),

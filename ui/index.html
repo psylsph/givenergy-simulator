@@ -979,13 +979,13 @@
     //     the inverter's *physical* AC output (`max_ac_watts`), NOT a grid
     //     export limit — e.g. 3000 W for a 3 kW AC-coupled unit. The
     //     label is "Inverter Max AC Output" in this mode.
-    //   - Three-phase / HV / ACCoupledThreePhase6kW: HR 1063 (`p_export_limit`,
-    //     C.deci encoding, ×0.1 dW). This is the *grid-port export limit*
-    //     — the regulatory cap on what can flow out to the grid. The input
-    //     is in watts; the backend multiplies by 10 on the way to the
-    //     register.
+    //   - Three-phase / HV / ACCoupledThreePhase6kW: HR 1102
+    //     (`export_power_limit`, raw watts, switched on by HR 1103
+    //     `enable_export_limit`). This is the *grid-port export limit* — the
+    //     regulatory cap on what can flow out to the grid. HR 1063 is a
+    //     different register (`export_power_rate`, a percentage).
     //   - EMS / EmsCommercial / Gateway: HR 2071 (`export_power_limit`,
-    //     raw watts). Same semantics as HR 1063.
+    //     raw watts). Same semantics as HR 1102.
     // The label switches between "Inverter Max AC Output" and "Grid Port
     // Export Limit" so a UK installer reading the GUI doesn't confuse a
     // 3 kW inverter's hardware capability with the 3680 W EREC G98
@@ -1011,17 +1011,15 @@
     // auto-set per inverter family at plant creation (see
     // `sim_models::default_export_limit_w_for`) and is not editable from
     // the GUI — Modbus clients can still write to the wire register (HR
-    // 102 for single-phase / HR 1063 for three-phase / HR 2071 for EMS)
+    // 102 for single-phase / HR 1102 for three-phase / HR 2071 for EMS)
     // via `set_grid_export_limit` if a non-default limit is needed.
     const GRID_EXPORT_LIMIT_NOTES = {
       // UK EREC G98 single-phase Micro-generator cap: 16 A × 230 V = 3680 W.
       SinglePhase: 'UK EREC G98 single-phase (16 A × 230 V = 3680 W). Honored in ExportLimit mode.',
-      // Three-phase: HR 1063 (`p_export_limit`, C.deci = watts × 10 in a
-      // u16). givenergy-modbus hard-caps writes at `max=6500` and the u16
-      // ceiling is 6553.5 W, so the default is clamped to the wire ceiling
-      // (6500 W) to round-trip exactly. The UK legal G98 three-phase cap is
-      // 11_040 W but the register physically cannot represent it.
-      ThreePhase: 'Three-phase grid export limit (HR 1063, ×0.1 dW). Wire ceiling 6500 W (givenergy-modbus max). UK G98 legal cap is 11.04 kW but the register can’t represent it.',
+      // Three-phase: HR 1102 (`export_power_limit`, raw u16 watts), applied
+      // while HR 1103 (`enable_export_limit`) is set. The default is 6500 W;
+      // the UK G98 three-phase cap is 11_040 W, which the register can hold.
+      ThreePhase: 'Three-phase grid export limit (HR 1102, raw W, enabled by HR 1103). Default 6500 W; UK G98 three-phase cap is 11.04 kW.',
       // EMS / Gateway: full 16-bit register (HR 2071). No G98 cap on the
       // wire — operator must configure explicitly (default 0 W).
       Ems: 'EMS export limit (HR 2071, full 16-bit). No G98 cap on the wire — operator must configure.',
@@ -1839,7 +1837,7 @@
     // The grid export limit is auto-set per inverter family at plant
     // creation (see `sim_models::default_export_limit_w_for`) and is not
     // editable from this GUI. Modbus clients can still write to the wire
-    // register (HR 102 for single-phase / HR 1063 for three-phase / HR 2071
+    // register (HR 102 for single-phase / HR 1102 for three-phase / HR 2071
     // for EMS) via the `set_grid_export_limit` Tauri command if a non-default
     // limit is needed. The display is refreshed from `updateDashboard(s)`
     // on every state_changed event.

@@ -289,24 +289,18 @@ pub fn pause_support(inverter_type: &str, arm_fw: u16) -> PauseSupport {
 // is limited to 16 A per phase: 3680 W single-phase (16 A × 230 V) or
 // 11 040 W three-phase (3 × 16 A × 230 V).
 //
-// NOTE on HR 1063: upstream givenergy-modbus (e9def9e) renamed this register
-// `p_export_limit` (watts, max=6500) → `export_power_rate` (0–100% of rated
-// power, C.deci, raw 0–1000), matching the v4.1.6 doc name
-// `BackflowPowerRateSet`. The simulator still models HR 1063 as watts × 10
-// (clamped to u16, max 6553.5 W) for round-trip consistency with the existing
-// tests and clients. The three-phase default is therefore the wire ceiling of
-// 6500 W so `state ↔ HR 1063` round-trips exactly. Converting the projection
-// + write path to the rate-based model is a tracked follow-up.
+// NOTE on the three-phase export limit: HR 1102 `export_power_limit` is the
+// real limit, a plain uint16 of watts switched on by HR 1103
+// `enable_export_limit`. HR 1063 is `export_power_rate`, a percentage of rated
+// power in 0.1 % units, and is not modelled by the plant. The three-phase
+// default below predates that and is kept at 6500 W.
 
 /// Default UK single-phase G98 Micro-generator limit: 16 A × 230 V = 3680 W.
 pub const DEFAULT_G98_SINGLE_PHASE_EXPORT_W: f64 = 3680.0;
 
-/// Wire ceiling for the three-phase export limit, in watts.
-///
-/// HR 1063 is encoded as watts × 10 into a u16 (max 6553.5 W); the default is
-/// clamped to 6500 W so the value round-trips exactly through the register
-/// projection. (Upstream models HR 1063 as an export-rate %; see the note
-// above.)
+/// Default three-phase export limit, in watts (the limit is served raw at
+/// HR 1102). Kept at 6500 W from when HR 1063 was modelled as watts x 10; the
+/// UK G98 three-phase figure would be 11 040 W.
 pub const DEFAULT_G98_THREE_PHASE_EXPORT_W: f64 = 6500.0;
 
 /// Default grid-export limit for a new plant, in watts.
@@ -660,6 +654,13 @@ pub struct InverterState {
     pub ac_power_w: f64,
     /// Export limit in watts (only relevant in ExportLimit mode).
     pub export_limit_w: f64,
+    /// Whether the export limit is applied. Three-phase inverters switch
+    /// `export_power_limit` (HR 1102, watts) on and off with
+    /// `enable_export_limit` (HR 1103); disabling keeps the configured watts
+    /// so enabling restores them. Plants saved before this existed always
+    /// applied their limit, so a missing value loads as enabled.
+    #[serde(default = "default_true")]
+    pub export_limit_enabled: bool,
     /// Inverter temperature in °C.
     pub temperature_celsius: f64,
     /// Manual inverter temperature override in °C. When `Some(t)` the
@@ -707,6 +708,7 @@ impl Default for InverterState {
             // at plant-creation time so three-phase / EMS plants get the
             // correct per-family default.
             export_limit_w: DEFAULT_G98_SINGLE_PHASE_EXPORT_W,
+            export_limit_enabled: true,
             temperature_celsius: 35.0,
             temperature_override: None,
             dsp_firmware_version: default_dsp_firmware(),
@@ -2409,6 +2411,26 @@ mod tests {
     }
 
     #[test]
+    fn export_limit_is_enabled_by_default_and_old_saves_load_enabled() {
+        // `export_limit_enabled` models the three-phase HR 1103 flag. A plant
+        // saved before it existed carries a configured limit that was always
+        // applied, so it must load enabled.
+        assert!(InverterState::default().export_limit_enabled);
+        let mut v = serde_json::to_value(InverterState::default()).unwrap();
+        v.as_object_mut().unwrap().remove("export_limit_enabled");
+        let i: InverterState = serde_json::from_value(v).unwrap();
+        assert!(i.export_limit_enabled);
+
+        let off = InverterState {
+            export_limit_enabled: false,
+            ..InverterState::default()
+        };
+        let back: InverterState =
+            serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!back.export_limit_enabled, "a disabled flag round-trips");
+    }
+
+    #[test]
     fn battery_serial_defaults_to_unassigned_and_old_saves_load_without_one() {
         assert_eq!(BatteryState::default().serial, "");
         // A plant saved before 0.18.10 has no `serial`: it loads as unassigned,
@@ -2898,16 +2920,11 @@ mod tests {
     }
 
     #[test]
-    fn three_phase_default_is_wire_ceiling_6500_w() {
-        // UK EREC G98 three-phase Micro-generator cap is 11.04 kW, but the
-        // wire register HR 1063 (`p_export_limit`, C.deci) encodes watts × 10
-        // into a u16. givenergy-modbus hard-caps writes at `max=6500`, and
-        // even the raw u16 ceiling (65 535 dW = 6553.5 W) is below the legal
-        // limit. We therefore default to 6500 W so the value round-trips
-        // exactly on the wire: the Modbus client reads back the same value
-        // that `state.inverter.export_limit_w` holds, with no silent
-        // clamping. A higher default (e.g. 11 040 W) would be clamped by the
-        // projection and the client would read 6553.5 W instead.
+    fn three_phase_default_is_6500_w() {
+        // The three-phase default is 6500 W, a value kept from when HR 1063
+        // was modelled as watts × 10. The limit now lives at HR 1102 as raw
+        // watts (so 11 040 W would also round-trip); changing the default is
+        // a separate decision.
         assert_eq!(DEFAULT_G98_THREE_PHASE_EXPORT_W, 6500.0);
         for inv in &[
             "ThreePhase",
@@ -2920,7 +2937,7 @@ mod tests {
             assert_eq!(
                 default_export_limit_w_for(inv),
                 6500.0,
-                "{inv} should default to the HR 1063 wire ceiling (6500 W) for exact round-trip"
+                "{inv} should default to 6500 W"
             );
         }
     }

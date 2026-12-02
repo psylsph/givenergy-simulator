@@ -112,9 +112,9 @@ pub struct PlantStateDto {
     /// pinned; `None` = thermal model active. Surfaced so the GUI can show
     /// the override state and offer a Clear control.
     pub inverter_temperature_override: Option<f64>,
-    /// Live export power limit (W). Drives HR 1063 (`p_export_limit`, three-
-    /// phase / HV / AIO, ×0.1 dW encoding) and HR 2071 (`ems_export_power_limit`,
-    /// EMS / EmsCommercial / Gateway, raw watts). For single-phase / AC-coupled
+    /// Live export power limit (W). Drives HR 1102 (`export_power_limit`,
+    /// three-phase, raw watts, switched by HR 1103) and HR 2071
+    /// (`ems_export_power_limit`, EMS / EmsCommercial / Gateway, raw watts). For single-phase / AC-coupled
     /// / Gen1-4 the wire register HR 26 is read-only and mirrors
     /// `inverter_max_output_w` instead — the GUI uses the family classifier
     /// (see `sim_tauri::commands::GridPortPowerFamily`) to pick which field to

@@ -551,12 +551,18 @@ fn modbus_command_to_sim(cmd: &sim_modbus::ModbusCommand) -> Option<Command> {
             // inverter_export_limit_w
             Some(Command::SetExportLimit(cmd.value as f64))
         }
-        1063 => {
-            // tph_hr_p_export_limit — three-phase / HV / AIO. Wire encoding
-            // is C.deci (raw = watts × 10); convert back to user-friendly
-            // watts for `state.inverter.export_limit_w`.
-            Some(Command::SetExportLimit((cmd.value as f64) / 10.0))
+        1102 => {
+            // tph_hr_export_power_limit — three-phase `export_power_limit`,
+            // raw watts (C.uint16, no scaling).
+            Some(Command::SetExportLimit(cmd.value as f64))
         }
+        1103 => {
+            // tph_hr_enable_export_limit — switches the limit on or off,
+            // keeping the configured watts.
+            Some(Command::SetExportLimitEnabled(cmd.value != 0))
+        }
+        // HR 1063 is `export_power_rate` (a percentage), not the export
+        // limit: the register store keeps it and no command applies.
         2071 => {
             // ems_export_power_limit — EMS / EmsCommercial / Gateway. Raw
             // watts (C.uint16, no scaling).
@@ -1806,6 +1812,28 @@ fn apply_schedule_updates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_phase_export_limit_writes_route_to_hr_1102_and_1103_not_1063() {
+        let route =
+            |address, value| modbus_command_to_sim(&sim_modbus::ModbusCommand { address, value });
+        // HR 1102: export limit in raw watts (no x0.1).
+        assert!(matches!(
+            route(1102, 17000),
+            Some(Command::SetExportLimit(w)) if w == 17000.0
+        ));
+        // HR 1103: enable / disable, keeping the watts.
+        assert!(matches!(
+            route(1103, 0),
+            Some(Command::SetExportLimitEnabled(false))
+        ));
+        assert!(matches!(
+            route(1103, 1),
+            Some(Command::SetExportLimitEnabled(true))
+        ));
+        // HR 1063 is the export power rate (percent), not the limit.
+        assert!(route(1063, 755).is_none());
+    }
 
     #[test]
     fn simulate_batteries_default_to_a_new_pack() {

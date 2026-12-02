@@ -686,10 +686,10 @@ without an extra round trip.
 | Inverter family | Wire register | Encoding | Writable? | Notes |
 |---|---|---|---|---|
 | Single-phase / AC-coupled / Gen1-4 / PV / Polar / Gen3+ / AIO / AIOHybrid | HR 26 (`ge_hr_grid_port_max_power_output`) | `C.uint16` (raw = watts, no scaling) | **Read-only** | givenergy-modbus defines no setter; clients can read but not write. Simulator mirrors `state.config.max_ac_watts`. |
-| Three-phase / HV / ACCoupledThreePhase6kW | HR 1063 (`p_export_limit`) | `C.deci` (raw = watts × 10, clamped to u16) | Yes | givenergy-modbus `max=6500`. The simulator divides the raw value by 10 when ingesting a write and multiplies by 10 on the way out, so the user-facing unit is always watts. |
+| Three-phase / ACCoupledThreePhase6kW | HR 1102 (`export_power_limit`), enabled by HR 1103 (`enable_export_limit`) | `C.uint16` (raw = watts, no scaling; served clamped to 65534) | Yes | HR 1102 write → `SetExportLimit(value)`; HR 1103 write → `SetExportLimitEnabled(value != 0)` (disabling keeps the watts, `inverter.export_limit_enabled`). **HR 1063 is not the limit**: it is `export_power_rate`, a percentage of rated power in 0.1 % units (raw 0–1000, default 1000), a plain read/write register the plant ignores. |
 | EMS / EmsCommercial / Gateway12kW | HR 2071 (`ems_export_power_limit`) | `C.uint16` (raw = watts, no scaling) | Yes | givenergy-modbus does not set a max — full 16-bit range (0–65535 W) is valid. The schedule engine previously wrote this register from `schedule.export_power_limit_w`; it now mirrors the live `state.inverter.export_limit_w` so user edits take effect immediately. The schedule still drives the value during export windows via `SetExportLimit`. |
 
-All three registers project from `state.inverter.export_limit_w` (or, for
+The limit registers project from `state.inverter.export_limit_w` (or, for
 HR 26, `state.config.max_ac_watts`). When the schedule's export window is
 active, `sim_core::ScheduleEngine` copies `schedule.export_power_limit_w`
 into `state.inverter.export_limit_w` per tick — the same scalar the GUI
@@ -699,7 +699,8 @@ The `/api/invoke/{get,set}_grid_port_max_power` Tauri commands wrap the
 GUI side of this. Modbus client writes are routed via
 `sim-tauri::commands::modbus_address_to_command` (and the `sim-api`
 equivalent) — HR 102 → `SetExportLimit(value)`,
-HR 1063 → `SetExportLimit(value / 10.0)`, HR 2071 → `SetExportLimit(value)`.
+HR 1102 → `SetExportLimit(value)`, HR 1103 → `SetExportLimitEnabled(value != 0)`,
+HR 2071 → `SetExportLimit(value)`. HR 1063 has no command (stored only).
 
 ### Inverter fault registers (bit conventions)
 

@@ -187,7 +187,7 @@ fn build_plant_state(
         sim_models::max_ac_watts_for(&plant_state.config.inverter_type);
     // Seed the export limit at the standard UK EREC G98 default for this
     // inverter family: 3680 W (16 A × 230 V) for single-phase Micro-
-    // generators, 6500 W for three-phase (the wire ceiling on HR 1063),
+    // generators, 6500 W for three-phase (served as raw watts at HR 1102),
     // and 0 W for EMS (operator must configure explicitly since HR 2071
     // has no G98 cap on the wire). See
     // `sim_models::default_export_limit_w_for`.
@@ -470,13 +470,16 @@ fn modbus_address_to_command(address: u16, value: u16) -> Option<Command> {
         // HR 102 (internal) and the wire-protocol export limit to this
         // same state field.
         102 => Some(Command::SetExportLimit(value as f64)),
-        // HR 1063: Three-phase / HV / AIO `p_export_limit`. Wire encoding is
-        // `C.deci` (raw = watts × 10, clamped to u16). givenergy-modbus and
-        // giv_tcp both pass a `WriteHoldingRegisterRequest(1063, watts × 10)`,
-        // and givenergy-modbus caps `valid=(-6500, 6500)`. The simulator
-        // stores the user-friendly watts in `state.inverter.export_limit_w`;
-        // the projection in `sim-registers` re-multiplies by 10 on the way out.
-        1063 => Some(Command::SetExportLimit((value as f64) / 10.0)),
+        // HR 1102: three-phase `export_power_limit`, raw watts (C.uint16,
+        // no scaling), the real export limit (GivTCP replays HR1102 = 17000).
+        1102 => Some(Command::SetExportLimit(value as f64)),
+        // HR 1103: three-phase `enable_export_limit`. Switches the limit on or
+        // off and keeps the configured watts.
+        1103 => Some(Command::SetExportLimitEnabled(value != 0)),
+        // HR 1063 is NOT the export limit: it is `export_power_rate`, a
+        // percentage of rated power (0.1 % units, raw 0..=1000). The register
+        // store keeps what a client wrote; nothing in the plant reads it, so
+        // it has no command here.
         // HR 2071: EMS / EmsCommercial / Gateway `export_power_limit`. Raw
         // watts (C.uint16, no scaling).
         2071 => Some(Command::SetExportLimit(value as f64)),
@@ -1770,9 +1773,10 @@ pub async fn set_inverter_temperature(
 ///   on the wire (givenergy-modbus defines no setter, no `valid=` for write).
 ///   Clients can read it but cannot change it. The simulator mirrors
 ///   `state.config.max_ac_watts` there.
-/// * `ThreePhase` — HR 1063 `p_export_limit`, encoded `C.deci` (raw = watts
-///   × 10). givenergy-modbus caps `max=6500`. Round-trips via
-///   `state.inverter.export_limit_w`.
+/// * `ThreePhase` — HR 1102 `export_power_limit`, raw watts (`C.uint16`, no
+///   scaling), switched on by HR 1103 `enable_export_limit`. Round-trips via
+///   `state.inverter.export_limit_w`. (HR 1063 is `export_power_rate`, a
+///   percentage, and is not an export limit.)
 /// * `Ems` — HR 2071 `ems_export_power_limit`, raw watts (`C.uint16`). Used
 ///   by EMS, EmsCommercial, and the Gateway (Gateway inherits the EMS
 ///   register map per the giv_tcp / givenergy-modbus convention).
@@ -1787,8 +1791,8 @@ impl GridPortPowerFamily {
     /// Classify an inverter type string into the wire-protocol family.
     pub fn from_inverter_type(inverter_type: &str) -> Self {
         // Three-phase family: any device that exposes the TPH 1000-1124 HR
-        // block / 1000-1413 IR block and reads/writes `p_export_limit` at
-        // HR 1063. This includes ThreePhase*, AC-coupled three-phase
+        // block / 1000-1413 IR block and reads/writes `export_power_limit`
+        // at HR 1102. This includes ThreePhase*, AC-coupled three-phase
         // (0x6001) and the commercial AIO (0x4101). The Gen3 HV hybrids
         // (0x81xx) and AIO hybrids (0x82xx) are physically single-phase and
         // serve the single-phase map (issue #432).
@@ -1816,25 +1820,27 @@ impl GridPortPowerFamily {
     }
 
     /// Human-readable label used by the GUI to disambiguate the three
-    /// registers (HR 26 vs HR 1063 vs HR 2071). Drives the field label
+    /// registers (HR 26 vs HR 1102 vs HR 2071). Drives the field label
     /// and help text in the sidebar.
     ///
     /// Note the semantic split: HR 26 (SinglePhase) carries the inverter's
-    /// *physical* AC output, while HR 1063 / HR 2071 carry the *grid-port
+    /// *physical* AC output, while HR 1102 / HR 2071 carry the *grid-port
     /// export limit*. The labels make that distinction explicit so a UK
     /// installer doesn't read a 3 kW inverter's hardware capability as a
     /// 3000 W G98 grid-export cap.
     pub fn label(self) -> &'static str {
         match self {
             Self::SinglePhase => "Inverter Max AC Output (HR 26, read-only)",
-            Self::ThreePhase => "Grid Port Export Limit (HR 1063, ×0.1 dW)",
+            Self::ThreePhase => "Grid Port Export Limit (HR 1102, raw W)",
             Self::Ems => "Grid Port Export Limit (HR 2071, raw W)",
         }
     }
 
     /// Maximum user-facing watts this family will accept. Mirrors the wire
     /// register's safe-input ceiling:
-    /// * ThreePhase — givenergy-modbus `max=6500` on HR 1063.
+    /// * ThreePhase — u16 raw watts on HR 1102, stopping one below 0xFFFF
+    ///   so a valid limit never reads back as the all-ones pattern.
+    ///   givenergy-modbus sets no max for HR 1102.
     /// * Ems — 16-bit u16 register ceiling (65535 raw watts) on HR 2071.
     ///   givenergy-modbus doesn't set a max for HR 2071.
     /// * SinglePhase — N/A (HR 26 is read-only on the wire; setter
@@ -1842,7 +1848,7 @@ impl GridPortPowerFamily {
     pub fn max_w(self) -> f64 {
         match self {
             Self::SinglePhase => 0.0,
-            Self::ThreePhase => 6500.0,
+            Self::ThreePhase => 65534.0,
             Self::Ems => 65535.0,
         }
     }
@@ -1872,8 +1878,7 @@ pub async fn get_grid_port_max_power(state: State<'_, AppState>) -> Result<f64, 
     let watts = match family {
         GridPortPowerFamily::SinglePhase => e.state.config.max_ac_watts,
         // Both ThreePhase and Ems store the active limit in
-        // `state.inverter.export_limit_w`. The wire encoding (deci vs raw)
-        // is handled by the projection, not by this getter.
+        // `state.inverter.export_limit_w`. Both are raw watts on the wire.
         GridPortPowerFamily::ThreePhase | GridPortPowerFamily::Ems => {
             e.state.inverter.export_limit_w
         }
@@ -1891,8 +1896,7 @@ pub async fn get_grid_port_max_power(state: State<'_, AppState>) -> Result<f64, 
 ///   the plant configuration (`config.max_ac_watts`), not from a writable
 ///   register.
 /// * **Three-phase / AIO three-phase**: enqueues `SetExportLimit` with the
-///   raw watts. The projection in `sim-registers` encodes HR 1063 as
-///   `watts × 10` (C.deci) before serving it to Modbus clients. The HV hybrids
+///   raw watts, served verbatim at HR 1102 (C.uint16). The HV hybrids
 ///   (0x81xx/0x82xx) are single-phase and use HR 26 (issue #432).
 /// * **EMS / EmsCommercial / Gateway**: enqueues `SetExportLimit` with the
 ///   raw watts. HR 2071 is encoded verbatim (C.uint16, no scaling).
@@ -1925,8 +1929,8 @@ pub async fn set_grid_port_max_power(
         GridPortPowerFamily::ThreePhase | GridPortPowerFamily::Ems => {
             let mut eng = state.engine.lock().await;
             if let Some(e) = eng.as_mut() {
-                // Clamp to the family's wire-protocol maximum (6500 W on
-                // HR 1063, 65535 W on HR 2071). The register projection
+                // Clamp to the family's wire-protocol maximum (65534 W on
+                // HR 1102, 65535 W on HR 2071). The register projection
                 // further clamps the raw u16 value on the way out.
                 let clamped = family.clamp_watts(watts);
                 e.enqueue(Command::SetExportLimit(clamped));
@@ -1940,7 +1944,7 @@ pub async fn set_grid_port_max_power(
 ///
 /// Distinct from [`set_grid_port_max_power`]: that command targets the wire
 /// register whose semantics *change* per family (HR 26 hardware output for
-/// single-phase, HR 1063 / HR 2071 export limit for three-phase / EMS).
+/// single-phase, HR 1102 / HR 2071 export limit for three-phase / EMS).
 /// This command always targets the *grid export limit*:
 ///
 /// * **Single-phase**: writes the simulator-internal HR 102
@@ -1955,9 +1959,9 @@ pub async fn set_grid_port_max_power(
 ///   unchanged even if they exceed `max_ac_watts` (e.g. a UK installer
 ///   setting 3680 W on a 3 kW AC-coupled inverter) — the inverter
 ///   physically can't reach those watts, so the higher cap is harmless.
-/// * **Three-phase / EMS**: writes to the wire register HR 1063 / HR 2071
+/// * **Three-phase / EMS**: writes to the wire register HR 1102 / HR 2071
 ///   via `Command::SetExportLimit`, clamped to the family's wire ceiling
-///   (6500 W for HR 1063, 65535 W for HR 2071).
+///   (65534 W for HR 1102, 65535 W for HR 2071).
 #[tauri::command]
 pub async fn set_grid_export_limit(state: State<'_, AppState>, watts: f64) -> Result<(), String> {
     if !watts.is_finite() || watts < 0.0 {
@@ -2273,6 +2277,32 @@ mod tests {
     }
 
     #[test]
+    fn three_phase_export_limit_writes_route_to_hr_1102_and_1103_not_1063() {
+        // HR 1102 is the export limit in raw watts (no x0.1).
+        assert!(matches!(
+            modbus_address_to_command(1102, 17000),
+            Some(Command::SetExportLimit(w)) if w == 17000.0
+        ));
+        // HR 1103 enables / disables it.
+        assert!(matches!(
+            modbus_address_to_command(1103, 0),
+            Some(Command::SetExportLimitEnabled(false))
+        ));
+        assert!(matches!(
+            modbus_address_to_command(1103, 1),
+            Some(Command::SetExportLimitEnabled(true))
+        ));
+        // HR 1063 is the export power RATE (percent): stored by the register
+        // store only, it must not change the export limit.
+        assert!(modbus_address_to_command(1063, 755).is_none());
+        // HR 2071 (EMS) is unchanged.
+        assert!(matches!(
+            modbus_address_to_command(2071, 5000),
+            Some(Command::SetExportLimit(w)) if w == 5000.0
+        ));
+    }
+
+    #[test]
     fn grid_port_power_family_classifies_inverter_types() {
         use GridPortPowerFamily::*;
 
@@ -2379,36 +2409,37 @@ mod tests {
                 }
             }
         }
-        // HR 26/1063/2071 are mentioned in the labels so the GUI can show
+        // HR 26/1102/2071 are mentioned in the labels so the GUI can show
         // which register is in play without re-querying the inverter type.
         assert!(labels[0].contains("HR 26"));
-        assert!(labels[1].contains("HR 1063"));
+        assert!(labels[1].contains("HR 1102"));
+        assert!(!labels[1].contains("HR 1063"), "1063 is the export rate");
+        assert!(!labels[1].contains("dW"), "HR 1102 is plain watts");
         assert!(labels[2].contains("HR 2071"));
     }
 
     #[test]
     fn grid_port_power_family_clamp_per_family_max() {
-        // The wire-protocol max differs between HR 1063 (ThreePhase) and
-        // HR 2071 (EMS). A single value over both limits would either let
-        // EMS users accidentally write invalid HR 1063 values, or block
-        // EMS users from setting a reasonable high cap. Per-family clamps
-        // keep the GUI consistent with the underlying register.
-        assert_eq!(GridPortPowerFamily::ThreePhase.max_w(), 6500.0);
+        // Three-phase HR 1102 and EMS HR 2071 are both plain uint16 watts.
+        // The ceiling stops one below 0xFFFF so a valid limit never reads
+        // back as the all-ones pattern.
+        assert_eq!(GridPortPowerFamily::ThreePhase.max_w(), 65534.0);
         assert_eq!(GridPortPowerFamily::Ems.max_w(), 65535.0);
 
-        // 6500 W is the boundary case: must pass through unchanged on
-        // both families (fits exactly in the ThreePhase cap; comfortably
-        // below the EMS cap).
+        // The old HR 1063 ceiling (6500 W) is no longer a cap: a real
+        // three-phase export limit of 11 040 W (G98) fits.
         assert_eq!(GridPortPowerFamily::ThreePhase.clamp_watts(6500.0), 6500.0);
-        assert_eq!(GridPortPowerFamily::Ems.clamp_watts(6500.0), 6500.0);
-
-        // 7000 W exceeds the ThreePhase cap (HR 1063 max=6500) but is
-        // within the EMS cap (HR 2071 is 16-bit).
-        assert_eq!(GridPortPowerFamily::ThreePhase.clamp_watts(7000.0), 6500.0);
+        assert_eq!(
+            GridPortPowerFamily::ThreePhase.clamp_watts(11040.0),
+            11040.0
+        );
         assert_eq!(GridPortPowerFamily::Ems.clamp_watts(7000.0), 7000.0);
 
-        // 70000 W exceeds both caps; the EMS ceiling is 65535 W.
-        assert_eq!(GridPortPowerFamily::ThreePhase.clamp_watts(70000.0), 6500.0);
+        // Over the u16 range both families clamp to their ceiling.
+        assert_eq!(
+            GridPortPowerFamily::ThreePhase.clamp_watts(70000.0),
+            65534.0
+        );
         assert_eq!(GridPortPowerFamily::Ems.clamp_watts(70000.0), 65535.0);
 
         // Negative inputs pin to 0 on both families (defence-in-depth
@@ -2452,9 +2483,11 @@ mod tests {
             "negative inputs pin to 0"
         );
 
-        // Three-phase: wire ceiling 6500 W.
+        // Three-phase: HR 1102 is raw u16 watts, so 11 040 W (G98) fits and
+        // only the u16 range clamps.
         assert_eq!(clamp(GridPortPowerFamily::ThreePhase, 6500.0), 6500.0);
-        assert_eq!(clamp(GridPortPowerFamily::ThreePhase, 7000.0), 6500.0);
+        assert_eq!(clamp(GridPortPowerFamily::ThreePhase, 11040.0), 11040.0);
+        assert_eq!(clamp(GridPortPowerFamily::ThreePhase, 70000.0), 65534.0);
         assert_eq!(clamp(GridPortPowerFamily::ThreePhase, -5.0), 0.0);
 
         // EMS: full 16-bit ceiling.

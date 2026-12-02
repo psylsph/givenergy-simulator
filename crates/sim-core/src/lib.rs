@@ -58,6 +58,9 @@ pub use sim_models::{
 pub enum Command {
     SetInverterMode(InverterMode),
     SetExportLimit(f64),
+    /// Switch the export limit on or off, keeping the configured watts
+    /// (three-phase HR 1103 `enable_export_limit`).
+    SetExportLimitEnabled(bool),
     SetMinSoc(f64),
     SetMaxSoc(f64),
     InjectFault(String),
@@ -206,6 +209,7 @@ impl SimulationEngine {
             match cmd {
                 Command::SetInverterMode(mode) => self.state.inverter.mode_state.set_user(mode),
                 Command::SetExportLimit(limit) => self.state.inverter.export_limit_w = limit,
+                Command::SetExportLimitEnabled(on) => self.state.inverter.export_limit_enabled = on,
                 Command::SetMinSoc(v) => {
                     for b in &mut self.state.batteries {
                         b.min_soc = v;
@@ -931,7 +935,8 @@ impl InverterEngine {
             state.inverter.ac_power_w = ac_cap;
         }
 
-        if state.grid.power_w < 0.0 {
+        // A disabled limit (three-phase HR 1103 = 0) leaves export uncapped.
+        if state.inverter.export_limit_enabled && state.grid.power_w < 0.0 {
             let export = -state.grid.power_w;
             let capped = export.min(state.inverter.export_limit_w);
             let curtailed = export - capped;
@@ -5083,6 +5088,56 @@ mod tests {
         // Export limit should cap export at 1000W
         let export = -state.grid.power_w;
         assert!(export <= 1000.0 + 1.0, "Export should be capped at 1000W");
+    }
+
+    #[test]
+    fn set_export_limit_enabled_command_toggles_the_flag_and_keeps_the_limit() {
+        let mut engine = test_engine();
+        engine.state.inverter.export_limit_w = 4200.0;
+        assert!(engine.state.inverter.export_limit_enabled);
+
+        engine.enqueue(Command::SetExportLimitEnabled(false));
+        engine.apply_commands();
+        assert!(!engine.state.inverter.export_limit_enabled);
+        assert_eq!(
+            engine.state.inverter.export_limit_w, 4200.0,
+            "disabling keeps the configured limit"
+        );
+
+        engine.enqueue(Command::SetExportLimitEnabled(true));
+        engine.apply_commands();
+        assert!(engine.state.inverter.export_limit_enabled);
+        assert_eq!(engine.state.inverter.export_limit_w, 4200.0);
+    }
+
+    #[test]
+    fn disabled_export_limit_no_longer_caps_export() {
+        let run = |enabled: bool| -> f64 {
+            let mut state = PlantState::with_battery_count(ts(12), 1);
+            state.solar.generation_w = 8000.0;
+            state.load.demand_w = 1000.0;
+            state
+                .inverter
+                .mode_state
+                .set_user(InverterMode::ExportLimit);
+            state.inverter.export_limit_w = 1000.0;
+            state.inverter.export_limit_enabled = enabled;
+            state.batteries[0].soc_percent = 100.0;
+            state.sync_battery_from_vec();
+            let mut inv = InverterEngine::new();
+            let ctx = TickContext {
+                now: ts(12),
+                dt_hours: 1.0,
+            };
+            inv.update(&ctx, &mut state);
+            -state.grid.power_w
+        };
+        assert!(run(true) <= 1001.0, "enabled limit caps export at 1000 W");
+        assert!(
+            run(false) > 2000.0,
+            "disabled limit must let the surplus export, got {}",
+            run(false)
+        );
     }
 
     #[test]

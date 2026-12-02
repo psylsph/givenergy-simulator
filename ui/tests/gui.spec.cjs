@@ -536,14 +536,14 @@ test('grid export limit shows the single-phase G98 value', async ({ page }) => {
   await expect(page.locator('#grid-export-limit-note')).toHaveText(/G98 single-phase/);
 });
 
-test('grid export limit identifies the ThreePhase HR 1063 family', async ({ page }) => {
+test('grid export limit identifies the ThreePhase HR 1102 family', async ({ page }) => {
   await setupPage(page);
   await page.selectOption('#inverter-type', 'ThreePhase11kW');
   await page.click('#btn-create');
   await page.waitForTimeout(300);
 
   await expect(page.locator('#grid-export-limit-display')).toHaveText('6,500 W');
-  await expect(page.locator('#grid-export-limit-note')).toHaveText(/HR 1063/);
+  await expect(page.locator('#grid-export-limit-note')).toHaveText(/HR 1102/);
 });
 
 test('grid export limit identifies the Gateway HR 2071 family', async ({ page }) => {
@@ -561,7 +561,7 @@ test('grid export limit note reclassifies on inverter-type change', async ({ pag
   await expect(page.locator('#grid-export-limit-note')).toHaveText(/G98 single-phase/);
 
   await page.selectOption('#inverter-type', 'ThreePhase11kW');
-  await expect(page.locator('#grid-export-limit-note')).toHaveText(/HR 1063/);
+  await expect(page.locator('#grid-export-limit-note')).toHaveText(/HR 1102/);
   await expect(page.locator('#grid-export-limit-display')).toHaveText('—');
 
   await page.selectOption('#inverter-type', 'Gateway12kW');

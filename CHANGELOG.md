@@ -6,6 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Aligns the three-phase and temperature registers with the reference library
+(britkat1980/givenergy-modbus b0926a1, the fork GivTCP 3.7.0 pins), so
+home-energy-manager's local e2e tests exercise what real inverters serve.
+
+### Fixed
+
+- **Three-phase export limit.** The limit was served at HR 1063 as watts x 10.
+  HR 1063 is `export_power_rate`, a percentage of rated power in 0.1 % units
+  (raw 0-1000), and is now a plain read/write register defaulting to 1000
+  (100.0 %) that round-trips and is not tied to the limit. The limit is HR 1102
+  `export_power_limit` (raw watts, clamped to 65534) switched on by HR 1103
+  `enable_export_limit`. A write to HR 1102 sets the limit, a write to HR 1103
+  turns it on or off and keeps the watts (new `inverter.export_limit_enabled`,
+  default on, old saves load enabled; a disabled limit no longer caps export in
+  Export Limit mode; new `Command::SetExportLimitEnabled`). The GUI label and
+  hint name HR 1102, and the three-phase cap in the GUI commands is the u16
+  range (65534 W) instead of 6500 W. The three-phase default limit stays 6500 W.
+- **Three-phase battery current** (IR 1140) is served in 0.01 A units, as the
+  library decodes it (it was 0.1 A). Sign is unchanged: negative = charging.
+- **Sub-zero temperatures** are served as signed two's-complement deci-degrees:
+  inverter heatsink IR 41, charger IR 55, battery IR 56, three-phase IR
+  1128-1130, EMS inverter temperatures IR 2062-2065, LV BMS cell groups IR
+  76-79, `t_bms_mosfet` IR 81 and t_max / t_min IR 103-104, and HV BMU cell
+  temperatures IR 90-113. A negative reading used to saturate to 0.0 C.
+  BMS `t_min` is now always at or below `t_max`.
+
+### Tests
+
+- HR 1063 default, round trip and independence from the limit; HR 1102 watts,
+  clamping and 0 W; HR 1103 follows the flag; 1102/1103 catalogued inside the
+  polled HR 1080-1124 block and refused on single-phase models; write routing
+  in `sim-tauri` and `sim-api`; the flag's default, old-save load and effect
+  on the export cap; IR 1140 scale and sign; -3.5 C as 0xFFDD on every
+  register above.
+
 ## [0.18.11] - 2026-11-24
 
 ### Fixed
