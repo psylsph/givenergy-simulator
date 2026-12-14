@@ -9,3 +9,5 @@ build
 *.tmp
 *.bak
 CODE_REVIEW.md
+ui/test-results/
+ui/playwright-report/
