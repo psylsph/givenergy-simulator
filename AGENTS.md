@@ -60,6 +60,15 @@ ui/              — Web frontend (Vite + vanilla JS, served by Tauri on port 14
 
 ## Version
 
+**0.19.0** — Battery Cutoff and the Gen 1 4xx reserve fault
+(home-energy-manager #540): every discharge stops at the higher of the reserve
+(HR 110) and the Battery Cutoff (HR 114, writes now routed and kept 0-100); a
+Gen 1 on the original 4xx ARM line ignores the reserve and leaves HR 318 reads
+unanswered; `simulate --arm-firmware`; the GUI Limits card shows the cutoff and
+the floor in force. Also the GivTCP slot alignment (#519) and three-phase
+export limit / signed temperatures (#520). 675 Rust + 5/5 scenarios + 51 GUI
+green.
+
 **0.18.11** — The Gateway bank matches a live Gateway
 (home-energy-manager #456): one layout, version `GAAA0014` (IR(1603) = `0x0104`, digits as bytes,
 never a layout selector), `uint32` totals high register first, AIO serials in

@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-14
+
 Aligns the three-phase and temperature registers with the reference library
 (britkat1980/givenergy-modbus b0926a1, the fork GivTCP 3.7.0 pins), so
 home-energy-manager's local e2e tests exercise what real inverters serve,
