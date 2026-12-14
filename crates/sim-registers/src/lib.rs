@@ -444,6 +444,20 @@ impl RegisterStore {
         overlaps(1000, 1125) && !is_three_phase_inverter(&self.inverter_type)
     }
 
+    /// Whether a holding read of `[start, start + count)` goes unanswered: the
+    /// inverter sends no reply at all and the client times out. A Gen 1 on the
+    /// original 4xx firmware never answers a read covering the pause mode (HR
+    /// 318), though it takes the write (`sim_models::answers_pause_mode_read`,
+    /// GivTCP #673/#698). A store nothing has projected yet answers everything.
+    pub fn holding_read_unanswered(&self, start: u16, count: u16) -> bool {
+        if self.inverter_type.is_empty() {
+            return false;
+        }
+        let covers_pause_mode = (start as u32..start as u32 + count as u32).contains(&318);
+        let arm_fw = self.read_by_space(21, RegisterSpace::Holding).unwrap_or(0);
+        covers_pause_mode && !sim_models::answers_pause_mode_read(&self.inverter_type, arm_fw)
+    }
+
     /// Save the current EMS plant holding block (HR 2040-2075) so it can be
     /// carried forward if the next projection cycle doesn't update it.
     fn save_ems_block(&mut self) {
@@ -9752,6 +9766,75 @@ mod tests {
         assert_eq!(store.read_by_space(1103, RegisterSpace::Holding), Some(0));
 
         assert!(store.write(1103, 1), "HR 1103 must accept writes");
+    }
+
+    fn gen1_store(arm_fw: u16) -> RegisterStore {
+        let mut s = sim_models::PlantState::new(
+            chrono::NaiveDate::from_ymd_opt(2025, 6, 21)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+        );
+        s.config.inverter_type = "Gen1Hybrid".into();
+        s.inverter.arm_firmware_version = arm_fw;
+        let mut store = RegisterStore::new(default_register_catalogue());
+        store.project_from_state(&s);
+        store
+    }
+
+    #[test]
+    fn a_gen1_4xx_leaves_any_read_covering_hr_318_unanswered() {
+        let store = gen1_store(451);
+        assert!(store.holding_read_unanswered(318, 1));
+        assert!(store.holding_read_unanswered(318, 3));
+        assert!(store.holding_read_unanswered(300, 60));
+        assert!(store.holding_read_unanswered(310, 9), "ends on 318");
+        // Reads that don't cover HR 318 are answered.
+        assert!(!store.holding_read_unanswered(110, 1));
+        assert!(!store.holding_read_unanswered(300, 18), "ends on 317");
+        assert!(!store.holding_read_unanswered(319, 2));
+    }
+
+    #[test]
+    fn a_gen1_on_later_firmware_answers_hr_318() {
+        for arm_fw in [0, 187, 252] {
+            assert!(
+                !gen1_store(arm_fw).holding_read_unanswered(318, 1),
+                "ARM {arm_fw}"
+            );
+        }
+        // A store nothing has projected has no model and answers everything.
+        let empty = RegisterStore::new(default_register_catalogue());
+        assert!(!empty.holding_read_unanswered(318, 1));
+    }
+
+    #[test]
+    fn a_gen1_4xx_still_takes_the_hr_318_write() {
+        let mut store = gen1_store(451);
+        assert!(store.write(318, 2), "the write is taken (GivTCP #698)");
+        assert_eq!(store.read_by_space(318, RegisterSpace::Holding), Some(2));
+    }
+
+    #[test]
+    fn hr_114_battery_cutoff_projects_the_plant_cutoff() {
+        // HR 114 (`battery_discharge_min_power_reserve`, the Battery Cutoff)
+        // reads back the plant's cutoff and accepts writes (HEM #540).
+        let mut s = sim_models::PlantState::new(
+            chrono::NaiveDate::from_ymd_opt(2025, 6, 21)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+        );
+        s.config.inverter_type = "Gen1Hybrid".into();
+        let mut store = RegisterStore::new(default_register_catalogue());
+        store.project_from_state(&s);
+        assert_eq!(store.read_by_space(114, RegisterSpace::Holding), Some(4));
+
+        s.battery_discharge_min_power_reserve = 15.0;
+        store.project_from_state(&s);
+        assert_eq!(store.read_by_space(114, RegisterSpace::Holding), Some(15));
+
+        assert!(store.write(114, 20), "HR 114 must accept writes");
     }
 
     #[test]

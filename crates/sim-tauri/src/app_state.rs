@@ -159,7 +159,15 @@ pub struct PlantStateDto {
 pub struct ScheduleDto {
     pub enable_discharge: bool,
     pub enable_charge: bool,
+    /// Minimum SOC (HR 110).
     pub soc_reserve: f64,
+    /// Battery Cutoff (HR 114): the SOC discharging stops at in every mode.
+    pub battery_cutoff: f64,
+    /// True when the firmware ignores Minimum SOC (Gen 1 on 4xx, HEM #540).
+    pub reserve_ignored: bool,
+    /// The SOC discharging actually stops at: the cutoff when the reserve
+    /// is ignored, otherwise the higher of the two.
+    pub discharge_floor: f64,
     pub charge_target_soc: f64,
     pub charge_target_soc_2: f64,
     pub discharge_target_soc: f64,
@@ -385,6 +393,9 @@ impl ScheduleDto {
             enable_charge: schedule.is_some_and(|s| s.enable_charge),
             enable_discharge: schedule.is_some_and(|s| s.enable_discharge),
             soc_reserve: state.min_aggregate_soc(),
+            battery_cutoff: state.battery_discharge_min_power_reserve,
+            reserve_ignored: state.ignores_battery_reserve(),
+            discharge_floor: state.min_discharge_soc(),
             charge_target_soc: ct1,
             charge_target_soc_2: ct2,
             charge_target_soc_3: ct3,
@@ -655,6 +666,41 @@ mod tests {
         assert_eq!(dto.battery_pause_mode, 2);
         assert_eq!(dto.pause_slot_start, 400);
         assert_eq!(dto.pause_slot_end, 300);
+    }
+
+    #[test]
+    fn schedule_dto_shows_the_battery_cutoff_and_the_floor_in_force() {
+        // HEM #540: the GUI showed only HR 110, so a client's HR 114 write
+        // was invisible. A Gen 1 on 4xx ignores the reserve and stops at the
+        // cutoff; every other inverter stops at the higher of the two.
+        let mut state = PlantState::new(ts());
+        state.config.inverter_type = "Gen1Hybrid".to_string();
+        state.battery_discharge_min_power_reserve = 20.0;
+        for b in &mut state.batteries {
+            b.min_soc = 4.0;
+        }
+
+        state.inverter.arm_firmware_version = 451;
+        let dto = ScheduleDto::from_state(&state, None);
+        assert_eq!(dto.soc_reserve, 4.0);
+        assert_eq!(dto.battery_cutoff, 20.0);
+        assert!(dto.reserve_ignored);
+        assert_eq!(dto.discharge_floor, 20.0);
+
+        // The cutoff below the reserve: 4xx still stops only at the cutoff.
+        state.battery_discharge_min_power_reserve = 4.0;
+        for b in &mut state.batteries {
+            b.min_soc = 25.0;
+        }
+        let dto = ScheduleDto::from_state(&state, None);
+        assert_eq!(dto.discharge_floor, 4.0);
+
+        // Fixed firmware honours the reserve.
+        state.inverter.arm_firmware_version = 252;
+        let dto = ScheduleDto::from_state(&state, None);
+        assert!(!dto.reserve_ignored);
+        assert_eq!(dto.battery_cutoff, 4.0);
+        assert_eq!(dto.discharge_floor, 25.0);
     }
 
     #[test]

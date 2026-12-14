@@ -232,6 +232,14 @@ enum Commands {
         /// DropConnection, Intermittent).
         #[arg(long, default_value = "Off")]
         dongle_misbehaviour: String,
+        /// ARM firmware version to report (HR 21), overriding the type default.
+        ///
+        /// Its century tells clients the 0x20xx hybrids apart, and it gates
+        /// firmware behaviour: eg. `--inverter Gen1Hybrid --arm-firmware 451`
+        /// is the original Gen 1 line, which ignores the battery reserve and
+        /// stops discharging only at the cutoff (HEM #540).
+        #[arg(long)]
+        arm_firmware: Option<u16>,
         /// Pin the inverter temperature (°C), bypassing the thermal model.
         ///
         /// Useful for holding a fixed temperature to exercise derating /
@@ -400,6 +408,14 @@ fn configure_inverter(state: &mut PlantState, inv_type: &str) {
     state.inverter.dsp_firmware_version = sim_models::dsp_firmware_for_inverter(inv_type);
 }
 
+/// Override the ARM firmware (HR 21) when `--arm-firmware` is given; without
+/// it the plant keeps 0, which reports the type default.
+fn apply_arm_firmware(state: &mut PlantState, arm_firmware: Option<u16>) {
+    if let Some(version) = arm_firmware {
+        state.inverter.arm_firmware_version = version;
+    }
+}
+
 fn parse_weather(s: &str) -> WeatherCondition {
     match s.to_lowercase().as_str() {
         "partly-cloudy" | "partly_cloudy" | "partlycloudy" => WeatherCondition::PartlyCloudy,
@@ -492,6 +508,11 @@ fn modbus_command_to_sim(cmd: &sim_modbus::ModbusCommand) -> Option<Command> {
         }
         50 => Some(Command::SetActivePowerRate(cmd.value as f64)),
         110 | 1109 => Some(Command::SetMinSoc(cmd.value as f64)),
+        // HR 114: the Battery Cutoff (`battery_discharge_min_power_reserve`),
+        // the SOC the inverter stops discharging at (HEM #540).
+        114 => Some(Command::SetBatteryDischargeMinPowerReserve(
+            cmd.value as f64,
+        )),
         // Single-phase DC HR111/112 use a 0-50 raw scale, while the
         // simulator stores normalized 0-100 limits.
         111 => Some(Command::SetBatteryChargeLimit(
@@ -637,6 +658,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             pv2_peak,
             fast,
             dongle_misbehaviour,
+            arm_firmware,
             inverter_temperature,
             evc_enabled,
             evc_cable,
@@ -663,6 +685,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pv2_peak,
                 fast,
                 &dongle_misbehaviour,
+                arm_firmware,
                 inverter_temperature,
                 evc_enabled,
                 evc_cable,
@@ -820,6 +843,7 @@ async fn simulate(
     pv2_peak: f64,
     fast: bool,
     dongle_misbehaviour: &str,
+    arm_firmware: Option<u16>,
     inverter_temperature: Option<f64>,
     evc_enabled: bool,
     evc_cable: bool,
@@ -852,6 +876,7 @@ async fn simulate(
 
     // Configure inverter
     configure_inverter(&mut state, inv_type);
+    apply_arm_firmware(&mut state, arm_firmware);
     state.config.solar_peak_watts = solar_peak;
     state.config.latitude = latitude;
     state.config.tick_interval_secs = tick_interval;
@@ -966,6 +991,9 @@ async fn simulate(
     tracing::info!("  Latitude:       {latitude}°");
     tracing::info!("  Start date:     {}", start_ts.date());
     tracing::info!("  Tick interval:  {tick_interval}s");
+    if let Some(version) = arm_firmware {
+        tracing::info!("  ARM firmware:   {version} (override)");
+    }
     if let Some(t) = inverter_temperature {
         tracing::info!("  Inv temp:       {t:.0}°C (pinned, thermal model off)");
     }
@@ -1996,6 +2024,61 @@ mod tests {
         clock.start_ts = d(2025, 6, 21).and_hms_opt(0, 0, 0).unwrap();
         let (seed, after) = seed_then_tick(clock);
         assert_ne!(after, seed);
+    }
+
+    /// Regression: HR 114 (the Battery Cutoff) was acknowledged but never
+    /// applied, as HR 1109 once was (HEM #540).
+    #[test]
+    fn battery_cutoff_hr114_routes_to_the_cutoff_command() {
+        match modbus_command_to_sim(&sim_modbus::ModbusCommand {
+            address: 114,
+            value: 15,
+        }) {
+            Some(Command::SetBatteryDischargeMinPowerReserve(value)) => assert_eq!(value, 15.0),
+            other => {
+                panic!("HR 114 must route to SetBatteryDischargeMinPowerReserve, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn simulate_arm_firmware_flag_defaults_to_the_type_default() {
+        use clap::Parser;
+        let arm_of = |c: Cli| match c.command {
+            Commands::Simulate { arm_firmware, .. } => arm_firmware,
+            _ => panic!("not simulate"),
+        };
+        let none = Cli::try_parse_from(["giv-sim", "simulate"]).unwrap();
+        assert_eq!(arm_of(none), None);
+        let some = Cli::try_parse_from([
+            "giv-sim",
+            "simulate",
+            "--inverter",
+            "Gen1Hybrid",
+            "--arm-firmware",
+            "451",
+        ])
+        .unwrap();
+        assert_eq!(arm_of(some), Some(451));
+    }
+
+    #[test]
+    fn an_arm_firmware_override_reaches_the_plant() {
+        let mut state = PlantState::new(
+            NaiveDate::from_ymd_opt(2025, 6, 21)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+        );
+        configure_inverter(&mut state, "Gen1Hybrid");
+        apply_arm_firmware(&mut state, None);
+        assert_eq!(state.inverter.arm_firmware_version, 0, "type default");
+        apply_arm_firmware(&mut state, Some(451));
+        assert_eq!(state.inverter.arm_firmware_version, 451);
+        assert!(sim_models::ignores_battery_reserve(
+            &state.config.inverter_type,
+            state.inverter.arm_firmware_version
+        ));
     }
 
     #[test]

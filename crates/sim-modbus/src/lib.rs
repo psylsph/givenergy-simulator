@@ -556,6 +556,23 @@ pub async fn run_modbus_server(
                                 }
                             }
 
+                            // A Gen 1 on 4xx firmware never answers a read
+                            // covering HR 318 (GivTCP #673): send nothing, so
+                            // the client times out, and keep the connection.
+                            if inner_func == FC_READ_HOLDING
+                                && battery_read.is_none()
+                                && store
+                                    .lock()
+                                    .await
+                                    .holding_read_unanswered(start_addr, count)
+                            {
+                                tracing::debug!(
+                                    "Read of HR {start_addr}+{count} left unanswered (no pause-mode read on this firmware)"
+                                );
+                                pending.drain(..frame_len);
+                                continue;
+                            }
+
                             let reg_data = if let Some(br) = battery_read {
                                 let batts = batt_state.lock().await;
                                 let store_guard = store.lock().await;

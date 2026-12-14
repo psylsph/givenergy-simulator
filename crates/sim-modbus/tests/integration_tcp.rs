@@ -486,6 +486,74 @@ async fn ac_coupled_takes_the_pause_mode_alone_on_the_wire() {
     assert_eq!(func, FC_WRITE_SINGLE);
 }
 
+fn gen1_state(arm_fw: u16) -> PlantState {
+    let ts = chrono::NaiveDate::from_ymd_opt(2025, 6, 1)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let mut state = PlantState::new(ts);
+    state.config.inverter_type = "Gen1Hybrid".to_string();
+    state.inverter.arm_firmware_version = arm_fw;
+    state.sync_battery_from_vec();
+    state
+}
+
+#[tokio::test]
+async fn gen1_4xx_never_answers_a_pause_mode_read_but_takes_the_write() {
+    // GivTCP #673/#698: a Gen 1 on ARM 451 doesn't answer a read of HR 318
+    // (the client times out), but the connection carries on and the write is
+    // taken.
+    let (addr, store, mut rx) = start_server(&gen1_state(451)).await;
+    let serial = serial_arr();
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+
+    let req = build_read_request(&serial, 0x32, FC_READ_HOLDING, 318, 1);
+    stream.write_all(&req).await.expect("write frame");
+    let mut buf = [0u8; 2048];
+    let silent = tokio::time::timeout(Duration::from_millis(400), stream.read(&mut buf)).await;
+    assert!(
+        silent.is_err(),
+        "HR 318 read must go unanswered, got {silent:?}"
+    );
+
+    // The same connection still answers the next read, in step.
+    let req = build_read_request(&serial, 0x32, FC_READ_HOLDING, 110, 1);
+    let raw = send_recv(&mut stream, &req).await;
+    let (_, func, payload) = decode_response(&raw);
+    assert_eq!(func, FC_READ_HOLDING);
+    let (start, count, _) = parse_read_payload(&payload);
+    assert_eq!(
+        (start, count),
+        (110, 1),
+        "the reply is for HR 110, not HR 318"
+    );
+
+    let req = build_write_request(&serial, 0x11, 318, 2);
+    let raw = send_recv(&mut stream, &req).await;
+    let (_, func, _) = decode_response(&raw);
+    assert_eq!(func, FC_WRITE_SINGLE, "the pause mode write is taken");
+    let cmd = rx.recv().await.expect("write forwarded");
+    assert_eq!((cmd.address, cmd.value), (318, 2));
+    assert_eq!(
+        store
+            .lock()
+            .await
+            .read_by_space(318, sim_registers::RegisterSpace::Holding),
+        Some(2)
+    );
+}
+
+#[tokio::test]
+async fn gen1_on_later_firmware_answers_a_pause_mode_read() {
+    let (addr, _store, _rx) = start_server(&gen1_state(252)).await;
+    let serial = serial_arr();
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let req = build_read_request(&serial, 0x32, FC_READ_HOLDING, 318, 1);
+    let raw = send_recv(&mut stream, &req).await;
+    let (_, func, _) = decode_response(&raw);
+    assert_eq!(func, FC_READ_HOLDING);
+}
+
 #[tokio::test]
 async fn gateway_three_phase_control_bank_rejected_on_wire() {
     // A real Gateway dongle has no three-phase control registers

@@ -60,8 +60,8 @@ ui/              — Web frontend (Vite + vanilla JS, served by Tauri on port 14
 
 ## Version
 
-**0.18.11** — The Gateway bank matches a live Gateway (home-energy-manager
-#456): one layout, version `GAAA0014` (IR(1603) = `0x0104`, digits as bytes,
+**0.18.11** — The Gateway bank matches a live Gateway
+(home-energy-manager #456): one layout, version `GAAA0014` (IR(1603) = `0x0104`, digits as bytes,
 never a layout selector), `uint32` totals high register first, AIO serials in
 a five-register stride from IR 1841. `gateway_fw_version` and the V2 paths are
 gone. 629 Rust + 5/5 scenarios green.
@@ -611,6 +611,32 @@ Modbus writes to HR 318/319/320 are reconciled into one `SetBatteryPause`
 command that preserves whichever fields weren't written this cycle (Tauri:
 `commands.rs` write loop; CLI: `enqueue_pause_slot_update`). A lone HR 318 write
 must NOT clobber the start/end window.
+
+### Discharge floor = max(reserve, cutoff); Gen 1 4xx ignores the reserve
+
+Every discharge (Eco, exports, calibration) stops at
+`sim_models::discharge_floor_soc(reserve, cutoff, ignores_reserve)`: the higher
+of the module's reserve (HR 110, `min_soc`) and the plant's Battery Cutoff (HR
+114, `battery_discharge_min_power_reserve`, default 4 %, kept 0-100 on write:
+0 is a valid register value, and only clients floor theirs at 4). On firmware that ignores the reserve it is the cutoff alone. Use
+`PlantState::min_discharge_soc()` (bank) or `discharge_floor_for(reserve)`
+(module), never `min_aggregate_soc()`, for anything that decides whether the
+battery may discharge; `min_aggregate_soc()` stays the HR 110 read-back.
+
+`sim_models::ignores_battery_reserve` is the one rule for the reserve fault
+(home-energy-manager #540): a Gen 1, or a 0x2002/0x2003 hybrid resolving to
+one, on the original 4xx ARM line (eg. 451). GivEnergy's 1xx line carries the
+"Reserve limit fix"; the numbering isn't chronological (1xx/2xx are newer). No
+type defaults to 4xx: reproduce it with `giv-sim simulate --inverter
+Gen1Hybrid --arm-firmware 451`. Whether a cutoff raised above 4 % holds on real
+4xx hardware is unconfirmed (the 1xx log also lists a "Cut-off limit fix"); the
+simulator assumes it does.
+
+A 4xx Gen 1 also never answers a read covering HR 318 but takes the write
+(GivTCP #673/#698): `RegisterStore::holding_read_unanswered` (from
+`sim_models::answers_pause_mode_read`) makes the Modbus server send no reply,
+so the client times out, and keep the connection. Both 4xx behaviours share
+one rule (`on_original_gen1_firmware` in `sim-models`).
 
 ### Time sync from Modbus writes (HR 35-40)
 

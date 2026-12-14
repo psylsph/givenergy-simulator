@@ -8,7 +8,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Aligns the three-phase and temperature registers with the reference library
 (britkat1980/givenergy-modbus b0926a1, the fork GivTCP 3.7.0 pins), so
-home-energy-manager's local e2e tests exercise what real inverters serve.
+home-energy-manager's local e2e tests exercise what real inverters serve,
+and models the Battery Cutoff and the Gen 1 4xx reserve fault
+(home-energy-manager #540).
+
+### Added
+
+- **Battery Cutoff is a discharge floor** (home-energy-manager #540). HR 114
+  `battery_discharge_min_power_reserve` was stored but never acted on: every
+  discharge (Eco, exports, calibration) now stops at the higher of the reserve
+  (HR 110) and the cutoff, shared by `BatteryEngine`, the discharge ceiling,
+  calibration's discharge stage and the export window through
+  `sim_models::discharge_floor_soc` and `PlantState::min_discharge_soc`.
+- **Gen 1 4xx firmware ignores the reserve** (#540). A Gen 1 (or a
+  0x2002/0x2003 hybrid resolving to one) on the original 4xx ARM firmware line
+  (eg. 451) discharges past HR 110 and stops only at the cutoff, as owners
+  report and GivEnergy's 1xx "Reserve limit fix" confirms
+  (`sim_models::ignores_battery_reserve`). No type defaults to 4xx, so existing
+  plants are unchanged.
+- **Gen 1 4xx firmware doesn't answer a pause-mode read** (#540). Like the
+  real units (GivTCP #673/#698), it takes an HR 318 write and pauses, but a
+  read covering HR 318 gets no reply at all, so the client times out; the
+  connection stays open and later requests are answered in step
+  (`RegisterStore::holding_read_unanswered`,
+  `sim_models::answers_pause_mode_read`).
+- **`giv-sim simulate --arm-firmware`** overrides the ARM firmware (HR 21),
+  eg. `--inverter Gen1Hybrid --arm-firmware 451`.
+- **The GUI shows the Battery Cutoff** (#540). The Limits card lists the
+  cutoff under Minimum SOC and the SOC discharging actually stops at; on 4xx
+  firmware Minimum SOC is struck through and the floor says the reserve is
+  ignored.
 
 ### Fixed
 
@@ -31,9 +60,25 @@ home-energy-manager's local e2e tests exercise what real inverters serve.
   76-79, `t_bms_mosfet` IR 81 and t_max / t_min IR 103-104, and HV BMU cell
   temperatures IR 90-113. A negative reading used to saturate to 0.0 C.
   BMS `t_min` is now always at or below `t_max`.
+- **HR 114 writes had no effect.** The register accepted a write, but neither
+  write path (`sim-tauri`, `sim-api`) routed it to the plant. It now applies
+  `Command::SetBatteryDischargeMinPowerReserve`, which now keeps 0-100 %
+  (it raised anything under 4 to 4; 0 is a valid register value).
 
 ### Tests
 
+- The discharge floor (reserve vs cutoff, firmware that ignores the reserve);
+  `ignores_battery_reserve` per model and firmware (4xx boundaries, firmware
+  0, the resolved 0x20xx hybrids); the discharge ceiling at a raised cutoff;
+  the battery engine holding at a cutoff above the reserve, still charging
+  below it, a Gen 1 on 451 draining through its reserve to the cutoff and
+  holding at a raised one, fixed firmware honouring the reserve; calibration
+  finishing at the cutoff; the cutoff command keeping 0-100; HR 114 projection and
+  write routing in both write paths (each proven by removing the route); the
+  `--arm-firmware` flag and override; which reads a 4xx Gen 1 leaves
+  unanswered, that it still takes the HR 318 write, and on the wire that the
+  read times out while the same connection answers the next read (and ARM 252
+  still answers).
 - HR 1063 default, round trip and independence from the limit; HR 1102 watts,
   clamping and 0 W; HR 1103 follows the flag; 1102/1103 catalogued inside the
   polled HR 1080-1124 block and refused on single-phase models; write routing

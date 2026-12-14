@@ -21,6 +21,7 @@ const mockTauriScript = `
   function mockSchedule() {
     const sch = {
       enable_charge: false, enable_discharge: false, soc_reserve: 4,
+      battery_cutoff: 4, reserve_ignored: false, discharge_floor: 4,
       charge_target_soc: 100, battery_pause_mode: 0, pause_slot_start: 60, pause_slot_end: 60,
     };
     for (let i = 1; i <= 10; i++) {
@@ -31,7 +32,8 @@ const mockTauriScript = `
       sch['charge_target_soc_' + i] = 100;
       sch['discharge_target_soc_' + i] = 4;
     }
-    return sch;
+    // Tests may override schedule fields via __TAURI_MOCK__.schedule.
+    return Object.assign(sch, window.__TAURI_MOCK__.schedule || {});
   }
   // Complete BatteryModuleDto-shaped module so updateBatteryDisplay() can
   // call .toFixed() on every field (voltage_v, current_a, nominal_capacity_kwh,
@@ -306,6 +308,37 @@ for (const [type, label] of HIDDEN_TYPES) {
     await expect(page.locator('#schedule-display')).not.toContainText('Timed Discharge');
   });
 }
+
+// ===== Battery Cutoff (HEM #540) =====
+// The Limits card shows HR 110 and HR 114 and the floor discharging
+// actually stops at; on Gen 1 4xx firmware the reserve is struck through.
+
+test('Limits card shows the Battery Cutoff and the floor in force', async ({ page }) => {
+  await setupPage(page);
+  await page.evaluate(() => {
+    window.__TAURI_MOCK__.schedule = { soc_reserve: 25, battery_cutoff: 15, discharge_floor: 25 };
+  });
+  await page.click('#btn-create');
+  const card = page.locator('#schedule-display');
+  await expect(card.getByTestId('minimum-soc')).toHaveText('Minimum SOC 25%', { timeout: 5000 });
+  await expect(card.getByTestId('battery-cutoff')).toHaveText('Battery Cutoff 15%');
+  await expect(card.getByTestId('discharge-floor')).toHaveText('Stops discharging at 25%');
+  await expect(card.getByTestId('minimum-soc')).not.toHaveCSS('text-decoration-line', 'line-through');
+});
+
+test('Limits card marks Minimum SOC ignored on 4xx firmware', async ({ page }) => {
+  await setupPage(page);
+  await page.evaluate(() => {
+    window.__TAURI_MOCK__.schedule = {
+      soc_reserve: 25, battery_cutoff: 4, reserve_ignored: true, discharge_floor: 4,
+    };
+  });
+  await page.click('#btn-create');
+  const card = page.locator('#schedule-display');
+  await expect(card.getByTestId('discharge-floor')).toHaveText(
+    'Stops discharging at 4% (cutoff; 4xx firmware ignores Minimum SOC)', { timeout: 5000 });
+  await expect(card.getByTestId('minimum-soc')).toHaveCSS('text-decoration-line', 'line-through');
+});
 
 // ===== Mode and weather =====
 

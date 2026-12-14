@@ -1540,7 +1540,9 @@
           ${!showTimedDischarge ? '' : slotHtml('Timed Discharge',    sch.pause_slot_start,       sch.pause_slot_end,       sch.battery_pause_mode !== 0, '', null,                       'var(--yellow)')}
           <div style="border:1px solid var(--border);border-radius:6px;padding:6px">
             <div style="font-size:10px;color:var(--text-muted);margin-bottom:2px">Limits & Control</div>
-            <div style="font-size:12px;font-weight:600">Minimum SOC ${(sch.soc_reserve || 0).toFixed(0)}%</div>
+            <div style="font-size:12px;font-weight:600${sch.reserve_ignored ? ';text-decoration:line-through;opacity:0.6' : ''}" data-testid="minimum-soc">Minimum SOC ${(sch.soc_reserve || 0).toFixed(0)}%</div>
+            <div style="font-size:12px;font-weight:600" data-testid="battery-cutoff">Battery Cutoff ${(sch.battery_cutoff || 0).toFixed(0)}%</div>
+            <div style="font-size:10px;color:${sch.reserve_ignored ? 'var(--orange)' : 'var(--text-muted)'};margin-top:2px" data-testid="discharge-floor">Stops discharging at ${(sch.discharge_floor || 0).toFixed(0)}%${sch.reserve_ignored ? ' (cutoff; 4xx firmware ignores Minimum SOC)' : ''}</div>
             <div style="font-size:10px;color:var(--text-muted);margin-top:3px;line-height:1.4">
               <div>Charge Power Limit: <span style="color:var(--text)">${chargeLimit.toFixed(0)}%</span></div>
               <div>Discharge Power Limit: <span style="color:var(--text)">${dischargeLimit.toFixed(0)}%</span></div>

@@ -417,6 +417,9 @@ fn modbus_address_to_command(address: u16, value: u16) -> Option<Command> {
         // of HR 110 (`tph_battery_soc_reserve`) per givenergy-modbus and must
         // route to the same command so a three-phase client can configure it.
         110 | 1109 => Some(Command::SetMinSoc(value as f64)),
+        // HR 114: the Battery Cutoff (`battery_discharge_min_power_reserve`),
+        // the SOC the inverter stops discharging at (HEM #540).
+        114 => Some(Command::SetBatteryDischargeMinPowerReserve(value as f64)),
         // HR 111/112 use a 0-50 raw scale; the simulator stores normalized
         // 0-100 limits. AC-coupled / three-phase registers are direct.
         111 => Some(Command::SetBatteryChargeLimit(
@@ -2253,6 +2256,20 @@ mod tests {
         match modbus_address_to_command(110, 15) {
             Some(Command::SetMinSoc(value)) => assert_eq!(value, 15.0),
             other => panic!("HR 110 must route to SetMinSoc, got {other:?}"),
+        }
+    }
+
+    /// Regression: HR 114 (`battery_discharge_min_power_reserve`, the
+    /// Battery Cutoff) was writable in the register store but never reached
+    /// the plant, so a client setting the cutoff got an acknowledged write
+    /// with no effect (HEM #540).
+    #[test]
+    fn battery_cutoff_hr114_routes_to_the_cutoff_command() {
+        match modbus_address_to_command(114, 15) {
+            Some(Command::SetBatteryDischargeMinPowerReserve(value)) => assert_eq!(value, 15.0),
+            other => {
+                panic!("HR 114 must route to SetBatteryDischargeMinPowerReserve, got {other:?}")
+            }
         }
     }
 

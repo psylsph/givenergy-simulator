@@ -281,6 +281,55 @@ pub fn pause_support(inverter_type: &str, arm_fw: u16) -> PauseSupport {
     }
 }
 
+/// Whether this model's firmware ignores the battery reserve (HR 110) and
+/// discharges down to the cutoff (HR 114) instead (home-energy-manager #540).
+///
+/// The original Gen 1 firmware line, 4xx (eg. D0.450-A0.451, the last one
+/// GivEnergy published), has this fault: owners report the battery carrying on
+/// past the reserve and stopping only at the 4% cutoff. GivEnergy's Gen 1
+/// (A1xx-D1xx) firmware log lists a "Reserve limit fix" in the newer 1xx line.
+/// The numbering isn't chronological: 1xx and 2xx are newer than 4xx.
+///
+/// Gen 1 only. The 0x2002/0x2003 hybrids resolve by firmware century as in
+/// [`pause_support`], so on 4xx they are a Gen 1 too. `arm_fw` is resolved
+/// with [`effective_arm_firmware`]; no type defaults to a 4xx Gen 1.
+pub fn ignores_battery_reserve(inverter_type: &str, arm_fw: u16) -> bool {
+    on_original_gen1_firmware(inverter_type, arm_fw)
+}
+
+/// Whether the inverter answers a read of the pause mode (HR 318).
+///
+/// A Gen 1 on the original 4xx firmware takes an HR 318 write (and pauses)
+/// but never answers a read of it: the client times out (GivTCP #673, put
+/// back in #698 because Predbat relies on the write). Everything else
+/// answers, whether or not it has the register.
+pub fn answers_pause_mode_read(inverter_type: &str, arm_fw: u16) -> bool {
+    !on_original_gen1_firmware(inverter_type, arm_fw)
+}
+
+/// A Gen 1 (or a 0x2002/0x2003 hybrid resolving to one, as in
+/// [`pause_support`]) on the original 4xx ARM firmware line. The one rule
+/// behind [`ignores_battery_reserve`] and [`answers_pause_mode_read`].
+fn on_original_gen1_firmware(inverter_type: &str, arm_fw: u16) -> bool {
+    let arm_fw = effective_arm_firmware(inverter_type, arm_fw);
+    match inverter_type {
+        "Gen1Hybrid" | "Hybrid4600" | "Hybrid3600" => arm_fw / 100 == 4,
+        _ => false,
+    }
+}
+
+/// The SOC a battery stops discharging at: the higher of its reserve (HR 110)
+/// and the cutoff (HR 114), or the cutoff alone on firmware that ignores the
+/// reserve ([`ignores_battery_reserve`]). The cutoff applies to every
+/// discharge (Eco, exports, calibration), as on a real inverter.
+pub fn discharge_floor_soc(reserve: f64, cutoff: f64, ignores_reserve: bool) -> f64 {
+    if ignores_reserve {
+        cutoff
+    } else {
+        reserve.max(cutoff)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // UK EREC G98 / G99 standard grid-export limits
 // ---------------------------------------------------------------------------
@@ -1505,10 +1554,35 @@ impl PlantState {
     /// Mirrors `charge_power_ceiling_w` (replaces the old `soc_available` Wh-as-W
     /// term). Does NOT include the inverter AC throughput cap.
     pub fn discharge_power_ceiling_w(&self) -> f64 {
-        if self.aggregate_soc() <= self.min_aggregate_soc() + 1e-3 {
+        if self.aggregate_soc() <= self.min_discharge_soc() + 1e-3 {
             return 0.0;
         }
         self.effective_max_discharge_w().max(0.0)
+    }
+
+    /// Whether this plant's firmware ignores the reserve (HR 110) and stops
+    /// only at the cutoff (HR 114). See [`ignores_battery_reserve`].
+    pub fn ignores_battery_reserve(&self) -> bool {
+        ignores_battery_reserve(
+            &self.config.inverter_type,
+            self.inverter.arm_firmware_version,
+        )
+    }
+
+    /// The SOC a module with this reserve stops discharging at. See
+    /// [`discharge_floor_soc`].
+    pub fn discharge_floor_for(&self, reserve: f64) -> f64 {
+        discharge_floor_soc(
+            reserve,
+            self.battery_discharge_min_power_reserve,
+            self.ignores_battery_reserve(),
+        )
+    }
+
+    /// The SOC the bank stops discharging at: the highest module floor, as
+    /// [`Self::min_aggregate_soc`] is for the reserve alone.
+    pub fn min_discharge_soc(&self) -> f64 {
+        self.discharge_floor_for(self.min_aggregate_soc())
     }
 
     /// Aggregate net power in kW (positive = charging bank).
@@ -2561,6 +2635,125 @@ mod tests {
         assert_eq!(pause_support("ACCoupled", 200), ModeOnly);
         assert_eq!(pause_support("Gen1Hybrid", 186), NoPause);
         assert_eq!(pause_support("Gen1Hybrid", 187), ModeOnly);
+    }
+
+    // --- Battery cutoff and the Gen 1 4xx reserve fault (HEM #540) ---
+
+    #[test]
+    fn gen1_on_the_4xx_firmware_line_ignores_the_reserve() {
+        assert!(ignores_battery_reserve("Gen1Hybrid", 449));
+        assert!(ignores_battery_reserve("Gen1Hybrid", 451));
+        assert!(ignores_battery_reserve("Gen1Hybrid", 400));
+        assert!(ignores_battery_reserve("Gen1Hybrid", 499));
+        // The 1xx/2xx line carries the "Reserve limit fix".
+        assert!(!ignores_battery_reserve("Gen1Hybrid", 187));
+        assert!(!ignores_battery_reserve("Gen1Hybrid", 252));
+        assert!(!ignores_battery_reserve("Gen1Hybrid", 399));
+        assert!(!ignores_battery_reserve("Gen1Hybrid", 500));
+        // Firmware 0 is the type default (252), which is not 4xx.
+        assert!(!ignores_battery_reserve("Gen1Hybrid", 0));
+    }
+
+    #[test]
+    fn the_resolved_20xx_hybrids_follow_the_gen1_rule_on_4xx() {
+        // As in `pause_support`: century 4 resolves to a Gen1.
+        assert!(ignores_battery_reserve("Hybrid4600", 451));
+        assert!(ignores_battery_reserve("Hybrid3600", 451));
+        assert!(!ignores_battery_reserve("Hybrid4600", 318));
+        assert!(!ignores_battery_reserve("Hybrid4600", 852));
+    }
+
+    #[test]
+    fn no_other_model_ignores_the_reserve() {
+        for model in [
+            "Gen2Hybrid",
+            "Gen3Hybrid",
+            "Gen3",
+            "Gen3Plus5kW",
+            "ACCoupled",
+            "ACCoupled2",
+            "AllInOne",
+            "Gen3HvHybrid8kW",
+            "AIOHybrid10kW",
+            "ThreePhase",
+            "Gateway12kW",
+            "Polar5kW",
+        ] {
+            assert!(!ignores_battery_reserve(model, 451), "{model} on 451");
+            assert!(!ignores_battery_reserve(model, 0), "{model} default");
+        }
+    }
+
+    #[test]
+    fn a_gen1_on_4xx_firmware_does_not_answer_a_pause_mode_read() {
+        // GivTCP #673/#698: ARM 451 takes the HR 318 write but never answers
+        // a read of it.
+        assert!(!answers_pause_mode_read("Gen1Hybrid", 451));
+        assert!(!answers_pause_mode_read("Gen1Hybrid", 449));
+        assert!(!answers_pause_mode_read("Hybrid4600", 451));
+        assert!(answers_pause_mode_read("Gen1Hybrid", 187));
+        assert!(answers_pause_mode_read("Gen1Hybrid", 252));
+        assert!(answers_pause_mode_read("Gen1Hybrid", 0));
+        for model in [
+            "Gen2Hybrid",
+            "Gen3Hybrid",
+            "ACCoupled",
+            "AllInOne",
+            "Hybrid4600",
+        ] {
+            assert!(answers_pause_mode_read(model, 0), "{model}");
+        }
+    }
+
+    #[test]
+    fn the_discharge_floor_is_the_higher_of_reserve_and_cutoff() {
+        assert_eq!(discharge_floor_soc(15.0, 4.0, false), 15.0);
+        assert_eq!(discharge_floor_soc(15.0, 20.0, false), 20.0);
+        assert_eq!(discharge_floor_soc(4.0, 4.0, false), 4.0);
+    }
+
+    #[test]
+    fn firmware_that_ignores_the_reserve_stops_only_at_the_cutoff() {
+        assert_eq!(discharge_floor_soc(15.0, 4.0, true), 4.0);
+        assert_eq!(discharge_floor_soc(15.0, 15.0, true), 15.0);
+        assert_eq!(discharge_floor_soc(15.0, 20.0, true), 20.0);
+    }
+
+    fn plant_with_soc(soc: f64, reserve: f64, cutoff: f64) -> PlantState {
+        let mut state = PlantState::new(
+            chrono::NaiveDate::from_ymd_opt(2025, 6, 21)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+        );
+        state.batteries[0].soc_percent = soc;
+        state.batteries[0].min_soc = reserve;
+        state.battery_discharge_min_power_reserve = cutoff;
+        state.sync_battery_from_vec();
+        state
+    }
+
+    #[test]
+    fn a_cutoff_above_the_reserve_stops_the_discharge_ceiling() {
+        let state = plant_with_soc(15.0, 4.0, 15.0);
+        assert_eq!(state.min_discharge_soc(), 15.0);
+        assert_eq!(state.discharge_power_ceiling_w(), 0.0);
+        // Above it, discharge is allowed as before.
+        let state = plant_with_soc(30.0, 4.0, 15.0);
+        assert!(state.discharge_power_ceiling_w() > 0.0);
+    }
+
+    #[test]
+    fn a_gen1_4xx_discharges_through_its_reserve_down_to_the_cutoff() {
+        let mut state = plant_with_soc(10.0, 15.0, 4.0);
+        state.config.inverter_type = "Gen1Hybrid".into();
+        state.inverter.arm_firmware_version = 451;
+        assert_eq!(state.min_discharge_soc(), 4.0);
+        assert!(state.discharge_power_ceiling_w() > 0.0);
+        // The same plant on fixed firmware holds at the reserve.
+        state.inverter.arm_firmware_version = 252;
+        assert_eq!(state.min_discharge_soc(), 15.0);
+        assert_eq!(state.discharge_power_ceiling_w(), 0.0);
     }
 
     #[test]

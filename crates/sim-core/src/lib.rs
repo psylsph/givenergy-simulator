@@ -331,7 +331,9 @@ impl SimulationEngine {
                     self.state.enable_rtc = v;
                 }
                 Command::SetBatteryDischargeMinPowerReserve(v) => {
-                    self.state.battery_discharge_min_power_reserve = v.clamp(4.0, 100.0);
+                    // 0-100: 0 is a valid register value (clients such as
+                    // GivTCP floor their own writes at 4, the inverter doesn't).
+                    self.state.battery_discharge_min_power_reserve = v.clamp(0.0, 100.0);
                 }
                 Command::SetExportPriority(v) => {
                     self.state.export_priority = v.min(2);
@@ -1128,7 +1130,9 @@ impl CalibrationEngine {
             }
 
             CalibrationStage::DischargeToEmpty => {
-                let reserve = state.min_aggregate_soc().min(state.max_aggregate_soc());
+                // The discharge stops at the floor (reserve or cutoff), so
+                // that is where the stage ends.
+                let reserve = state.min_discharge_soc().min(state.max_aggregate_soc());
                 let all_empty = targets
                     .iter()
                     .all(|&i| state.batteries[i].soc_percent <= (reserve + 0.5));
@@ -1331,6 +1335,11 @@ impl DeviceModel for BatteryEngine {
         let inverter_type = state.config.inverter_type.clone();
         let charge_limit_percent = state.battery_charge_limit_percent;
         let discharge_limit_percent = state.battery_discharge_limit_percent;
+        // Each module stops discharging at the higher of its reserve and the
+        // cutoff (HR 114), or at the cutoff alone on firmware that ignores
+        // the reserve (Gen 1 4xx, home-energy-manager #540).
+        let cutoff = state.battery_discharge_min_power_reserve;
+        let ignores_reserve = state.ignores_battery_reserve();
 
         for b in &mut state.batteries {
             if b.power_kw > 0.0 {
@@ -1355,7 +1364,10 @@ impl DeviceModel for BatteryEngine {
                 b.power_kw = b.power_kw.max(-max_discharge_kw);
             }
 
-            // A module whose SOC sits on its reserve (discharging) or its
+            let discharge_floor =
+                sim_models::discharge_floor_soc(b.min_soc, cutoff, ignores_reserve);
+
+            // A module whose SOC sits on its floor (discharging) or its
             // limit (charging) cannot move, so no power flows: reporting it
             // would feed the house, the throughput count and the heat model
             // with energy that never left the module. The grid reconciliation
@@ -1363,7 +1375,7 @@ impl DeviceModel for BatteryEngine {
             // active the SOC is frozen on purpose, so power keeps flowing.
             if state.manual_soc_hold_ticks == 0 {
                 let held_charging = b.power_kw > 0.0 && b.soc_percent >= b.max_soc;
-                let held_discharging = b.power_kw < 0.0 && b.soc_percent <= b.min_soc;
+                let held_discharging = b.power_kw < 0.0 && b.soc_percent <= discharge_floor;
                 if held_charging || held_discharging {
                     b.power_kw = 0.0;
                 }
@@ -1392,10 +1404,11 @@ impl DeviceModel for BatteryEngine {
                 let delta_soc = (effective_power_kw * ctx.dt_hours) / b.capacity_kwh * 100.0;
                 let before = b.soc_percent;
                 b.soc_percent += delta_soc;
-                // Clamp to min/max SOC. A reserve above the SOC (or a limit
-                // below it) stops the battery where it is, as on a real
-                // inverter; it never moves the SOC to the limit by itself.
-                let floor = b.min_soc.min(before);
+                // Clamp to the discharge floor and max SOC. A floor above the
+                // SOC (or a limit below it) stops the battery where it is, as
+                // on a real inverter; it never moves the SOC to the limit by
+                // itself.
+                let floor = discharge_floor.min(before);
                 let ceiling = b.max_soc.max(before);
                 b.soc_percent = b.soc_percent.clamp(floor, ceiling).clamp(0.0, 100.0);
             }
@@ -2344,7 +2357,7 @@ impl DeviceModel for ScheduleEngine {
                     || in_export_window(self.schedule.export_start_2, self.schedule.export_end_2)
                     || in_export_window(self.schedule.export_start_3, self.schedule.export_end_3);
 
-            if in_window && soc > state.min_aggregate_soc() {
+            if in_window && soc > state.min_discharge_soc() {
                 // During export window: cap export limit
                 state.inverter.export_limit_w = self.schedule.export_power_limit_w;
             }
@@ -3093,6 +3106,142 @@ mod tests {
             engine.state.calibration.stage,
             CalibrationStage::HoldingFull
         );
+    }
+
+    #[test]
+    fn calibration_discharge_stops_at_a_cutoff_above_the_reserve() {
+        // The cutoff is a floor for every discharge, calibration included, so
+        // the stage must finish there rather than wait forever for the reserve.
+        let mut engine = calibration_engine(CalibrationStage::DischargeToEmpty, 50.0, 10.0);
+        engine.state.battery_discharge_min_power_reserve = 30.0;
+        for _ in 0..2000 {
+            engine.tick();
+            if engine.state.calibration.stage == CalibrationStage::Complete {
+                break;
+            }
+        }
+        assert_eq!(engine.state.calibration.stage, CalibrationStage::Complete);
+        for b in &engine.state.batteries {
+            assert!(
+                b.soc_percent >= 30.0 - 1e-9 && b.soc_percent <= 30.5,
+                "{}",
+                b.soc_percent
+            );
+        }
+    }
+
+    // --- Battery cutoff (HR 114) and the Gen 1 4xx reserve fault (HEM #540) ---
+
+    /// One second of the battery engine on a 10 kWh module with the given
+    /// reserve and cutoff, as `inverter_type` on `arm_fw`. Returns the SOC and
+    /// the module power after the tick.
+    fn cutoff_tick(
+        inverter_type: &str,
+        arm_fw: u16,
+        soc: f64,
+        power_kw: f64,
+        reserve: f64,
+        cutoff: f64,
+    ) -> (f64, f64) {
+        let mut state = PlantState::new(ts(12));
+        state.config.inverter_type = inverter_type.into();
+        state.inverter.arm_firmware_version = arm_fw;
+        state.battery_discharge_min_power_reserve = cutoff;
+        state.batteries[0].soc_percent = soc;
+        state.batteries[0].power_kw = power_kw;
+        state.batteries[0].capacity_kwh = 10.0;
+        state.batteries[0].min_soc = reserve;
+        state.batteries[0].max_soc = 100.0;
+        state.sync_battery_from_vec();
+        let ctx = TickContext {
+            now: ts(12),
+            dt_hours: 1.0 / 3600.0,
+        };
+        BatteryEngine::new().update(&ctx, &mut state);
+        (state.batteries[0].soc_percent, state.batteries[0].power_kw)
+    }
+
+    #[test]
+    fn a_cutoff_above_the_reserve_stops_discharge() {
+        // Sitting on a 15% cutoff with a 4% reserve: held, no power.
+        assert_eq!(
+            cutoff_tick("Gen3Hybrid", 0, 15.0, -3.6, 4.0, 15.0),
+            (15.0, 0.0)
+        );
+        // Just above it, the tick may not take it below the cutoff.
+        let (soc, _) = cutoff_tick("Gen3Hybrid", 0, 15.0005, -3.6, 4.0, 15.0);
+        assert_eq!(soc, 15.0);
+    }
+
+    #[test]
+    fn a_cutoff_does_not_stop_charging_below_it() {
+        // 1 kW stays under the module's rate limit, so the power is untouched.
+        let (soc, power) = cutoff_tick("Gen3Hybrid", 0, 10.0, 1.0, 4.0, 15.0);
+        assert!(soc > 10.0 && soc < 11.0, "{soc}");
+        assert_eq!(power, 1.0);
+    }
+
+    #[test]
+    fn the_default_cutoff_changes_nothing_above_the_reserve() {
+        // 4% cutoff, 15% reserve, ordinary firmware: the reserve still holds.
+        assert_eq!(
+            cutoff_tick("Gen1Hybrid", 0, 15.0, -3.6, 15.0, 4.0),
+            (15.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn a_gen1_on_4xx_firmware_discharges_through_its_reserve() {
+        // #540: reserve 15%, cutoff 4%, ARM 451. The reserve is ignored.
+        let (soc, power) = cutoff_tick("Gen1Hybrid", 451, 15.0, -1.0, 15.0, 4.0);
+        assert!(soc < 15.0, "{soc}");
+        assert_eq!(power, -1.0);
+        let (soc, power) = cutoff_tick("Gen1Hybrid", 451, 10.0, -1.0, 15.0, 4.0);
+        assert!(soc < 10.0, "{soc}");
+        assert_eq!(power, -1.0);
+    }
+
+    #[test]
+    fn a_gen1_on_4xx_firmware_still_stops_at_the_cutoff() {
+        // The default 4% cutoff is where the reported units stop...
+        assert_eq!(
+            cutoff_tick("Gen1Hybrid", 451, 4.0, -3.6, 15.0, 4.0),
+            (4.0, 0.0)
+        );
+        // ...and raising it to the wanted floor holds the battery there.
+        assert_eq!(
+            cutoff_tick("Gen1Hybrid", 451, 15.0, -3.6, 15.0, 15.0),
+            (15.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn a_gen1_on_fixed_firmware_honours_its_reserve() {
+        for arm_fw in [187, 252] {
+            assert_eq!(
+                cutoff_tick("Gen1Hybrid", arm_fw, 15.0, -3.6, 15.0, 4.0),
+                (15.0, 0.0),
+                "ARM {arm_fw}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_cutoff_command_keeps_0_to_100() {
+        let mut engine = SimulationEngine::new(PlantState::new(ts(12)), vec![], 1);
+        engine.enqueue(Command::SetBatteryDischargeMinPowerReserve(15.0));
+        engine.tick();
+        assert_eq!(engine.state.battery_discharge_min_power_reserve, 15.0);
+        // 0% is a valid register value: it is kept, not raised to 4.
+        engine.enqueue(Command::SetBatteryDischargeMinPowerReserve(0.0));
+        engine.tick();
+        assert_eq!(engine.state.battery_discharge_min_power_reserve, 0.0);
+        engine.enqueue(Command::SetBatteryDischargeMinPowerReserve(3.0));
+        engine.tick();
+        assert_eq!(engine.state.battery_discharge_min_power_reserve, 3.0);
+        engine.enqueue(Command::SetBatteryDischargeMinPowerReserve(250.0));
+        engine.tick();
+        assert_eq!(engine.state.battery_discharge_min_power_reserve, 100.0);
     }
 
     // --- InverterEngine ---
