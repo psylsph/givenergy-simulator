@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- Bump `cookie` 0.18.1 → 0.18.3 (transitive via `tauri` / `wry`) for
+  GHSA-8wcq-xq25-7fhm: private cookie nonces can repeat in processes that
+  fork. Lockfile-only.
+
 ## [0.19.0] - 2026-12-14
 
 Aligns the three-phase and temperature registers with the reference library
